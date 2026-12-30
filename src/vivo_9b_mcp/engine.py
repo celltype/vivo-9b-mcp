@@ -342,7 +342,8 @@ class Vivo9BEngine:
             else:
                 eff_temp = temp_in
             eff_top_p = OPTIMAL_RRF8_TOP_P if n_samp > 1 else None
-            eff_presence = OPTIMAL_RRF8_PRESENCE_PENALTY if n_samp > 1 else None
+            # Keep presence_penalty=1.0 even in fast single-sample DEG mode to prevent Qwen3.5 gene-list loops.
+            eff_presence = OPTIMAL_RRF8_PRESENCE_PENALTY
 
         eff_consensus = (
             ("signed_contrastive_rrf" if n_samp > 1 else "borda")
