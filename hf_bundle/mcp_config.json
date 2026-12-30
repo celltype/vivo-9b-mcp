@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "celltype-vivo-9b": {
+      "command": "vivo-9b-mcp",
+      "args": [
+        "--vllm-url",
+        "http://127.0.0.1:8000/v1",
+        "--served-model",
+        "CellType/Vivo-9B",
+        "--transport",
+        "stdio"
+      ]
+    }
+  }
+}

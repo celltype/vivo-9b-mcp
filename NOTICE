@@ -1,0 +1,34 @@
+CellType Vivo-9B MCP Server (`celltype-vivo-9b-mcp`)
+Copyright (c) 2026 CellType Inc.
+
+1. Software License (MIT)
+   The MCP server, client code, playground UI, and helper scripts in this
+   repository are licensed under the MIT License (see `LICENSE`) without
+   additional software-use restrictions.
+
+2. Separate Model Weights License (`CellType/Vivo-9B`)
+   The `CellType/Vivo-9B` open-weights model is NOT included in this
+   repository and is distributed separately on Hugging Face under the
+   CellType Vivo 9B Non-Commercial Research License v1.0
+   (`celltype-vivo-nc-research-1.0`). Commercial use, commercial screening, or
+   commercial serving of the `CellType/Vivo-9B` model weights requires a
+   separate commercial license from CellType Inc. (contact: legal@celltype.com).
+
+3. Upstream Base Model Attribution
+   `CellType/Vivo-9B` is a fine-tuned derivative of `Qwen/Qwen3.5-9B`
+   (Copyright 2026 Alibaba Cloud), which is licensed under the Apache License,
+   Version 2.0. See the `NOTICE` and `LICENSE` files distributed with the
+   `CellType/Vivo-9B` model weights on Hugging Face.
+
+4. Model Weights Research-Only & Biosafety Terms (Summary)
+   Under the separate `CellType/Vivo-9B` model weights license
+   (`celltype-vivo-nc-research-1.0`), use of the `CellType/Vivo-9B` weights
+   and their outputs is restricted to non-commercial scientific research:
+   - No Clinical or Diagnostic Use: outputs are computational predictions that
+     require independent wet-lab validation and must not be used for clinical
+     diagnosis, prognosis, treatment selection, or patient care.
+   - Biosafety & Biosecurity: use of the model weights or outputs for CBRN
+     weapons, high-consequence pathogens, dangerous toxins, or
+     gain-of-function enhancement is prohibited under the weights license
+     (aligned with the Chan Zuckerberg Initiative Virtual Cells Platform
+     Acceptable Use Policy).
