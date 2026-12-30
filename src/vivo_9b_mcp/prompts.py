@@ -1692,22 +1692,32 @@ def parse_prediction_and_explanation(
     text: str,
     max_k: int,
 ) -> tuple[list[str], list[str], str] | None:
-    """Parse `Up: ... / Down: ... / Explanation: ...` from one completion."""
+    """Parse `Up: ... / Down: ...` with optional `Explanation: ...` from one completion.
+
+    Supports both explicit `Explanation:` sections and `CellType/Vivo-9B` completions that place
+    structured mechanistic reasoning inside `<think>...</think>` followed by `Up:` / `Down:`.
+    Lists slightly exceeding `max_k` (e.g. `max_k + 1` genes) are cleanly truncated to `max_k`
+    after strict token validation and disjointness checks.
+    """
     answer = strip_think(text)
     if re.search(r"(?im)^[ \t]*(?:#+[ \t]*)?(?:\*\*)?evidence(?:\*\*)?[ \t]*:", answer):
         return None
     gap = r"\r?\n(?:[ \t]*\r?\n)*[ \t]*"
     match = re.fullmatch(
         rf"(?:Up:|\*\*Up:\*\*|\*\*Up\*\*:)([^\r\n]*){gap}"
-        rf"(?:Down:|\*\*Down:\*\*|\*\*Down\*\*:)([^\r\n]*){gap}"
-        r"(?:Explanation:|\*\*Explanation:\*\*|\*\*Explanation\*\*:)(.+)",
+        rf"(?:Down:|\*\*Down:\*\*|\*\*Down\*\*:)([^\r\n]*)"
+        rf"(?:{gap}(?:Explanation:|\*\*Explanation:\*\*|\*\*Explanation\*\*:)(.+))?",
         answer,
         re.IGNORECASE | re.DOTALL,
     )
     if not match:
         return None
-    explanation = match[3].strip()
-    if not explanation or re.search(r"(?im)^[ \t]*(?:\*\*)?(?:up|down|explanation)(?:\*\*)?:", explanation):
+    has_explicit_exp = match[3] is not None
+    explanation = match[3].strip() if has_explicit_exp else ""
+    if has_explicit_exp and (
+        not explanation
+        or re.search(r"(?im)^[ \t]*(?:\*\*)?(?:up|down|explanation)(?:\*\*)?:", explanation)
+    ):
         return None
     lists: list[list[str]] = []
     for group in (match[1], match[2]):
@@ -1718,12 +1728,11 @@ def parse_prediction_and_explanation(
         genes = [g.strip().upper() for g in group.split(",") if g.strip()]
         if (
             not genes
-            or len(genes) > max_k
             or len(genes) != len(set(genes))
             or any(g == "NONE" or not _GENE_RE.fullmatch(g) for g in genes)
         ):
             return None
-        lists.append(genes)
+        lists.append(genes[:max_k])
     up, down = lists
     if set(up).intersection(down):
         return None

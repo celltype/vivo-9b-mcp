@@ -247,6 +247,23 @@ async def test_truncation_guards_on_pathway_and_inverse_and_no_stat1_invention_o
     assert inv["abstain"] is True
     assert "STAT1" not in str(inv["suggested_next_steps"])
 
+    # Live V4.2-9B predict_and_explain: falls back cleanly to <think> trace when Explanation: is omitted
+    eng_pae = Vivo9BEngine(
+        Vivo9BConfig(),
+        client=FakeVLLMClient(
+            lambda _kw: [
+                ChatChoice(
+                    text="Hypothesis: STAT1 drives IFN-gamma ISGs.\n</think>\n\nUp: none\nDown: STAT1, ISG15, MX1",
+                    finish_reason="stop",
+                )
+            ]
+        ),
+    )
+    pae = await eng_pae.predict_and_explain(intervention="STAT1", context="M1", max_k=2, enable_thinking=True)
+    assert pae["down_genes"] == ["STAT1", "ISG15"]
+    assert pae["explanation_source"] == "reasoning_trace"
+    assert "IFN-gamma" in pae["explanation"]
+
 
 @pytest.mark.asyncio
 async def test_preflight_next_step_includes_panel_and_cross_state_routing() -> None:

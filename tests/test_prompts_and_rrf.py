@@ -177,6 +177,16 @@ def test_predict_and_explain_prompt_and_strict_parser() -> None:
 
     assert parse_prediction_and_explanation("Up: ISG15\nDown: ISG15\nExplanation: bad", max_k=20) is None
 
+    # Live V4.2-9B output: structured <think> block + Up/Down without literal Explanation line + >max_k truncation
+    raw_v42 = (
+        "Hypothesis: STAT1 drives ISGs.\n</think>\n\n"
+        "Up: none\n"
+        "Down: IFI44L, STAT1, IFIT1, IFIT2, IFIT3"
+    )
+    parsed_v42 = parse_prediction_and_explanation(raw_v42, max_k=3)
+    assert parsed_v42 is not None
+    assert parsed_v42 == ([], ["IFI44L", "STAT1", "IFIT1"], "")
+
 
 def test_cross_state_prompts_include_condition_and_sort_without_state_b_leak() -> None:
     ctx_a = resolve_context("THP1")

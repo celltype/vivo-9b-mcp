@@ -526,7 +526,7 @@ class Vivo9BEngine:
         max_baseline_genes: int = 500,
         max_k: int = 40,
         temperature: float | None = None,
-        enable_thinking: bool = False,
+        enable_thinking: bool = True,
     ) -> dict[str, Any]:
         pert = normalize_intervention(intervention)
         _require_strict_int("max_k", max_k, lo=1, hi=150)
@@ -585,6 +585,21 @@ class Vivo9BEngine:
             dn_list = [g for g in dn_list if g in u_set]
 
         reasoning_trace = extract_think(ch.text) if enable_thinking else None
+        if explanation:
+            explanation_source = "explicit_section"
+            eff_explanation = explanation
+        elif reasoning_trace:
+            explanation_source = "reasoning_trace"
+            eff_explanation = reasoning_trace
+        else:
+            explanation_source = "omitted_direct_mode"
+            eff_explanation = ""
+        warnings = _context_warnings(ctx)
+        if explanation_source == "omitted_direct_mode":
+            warnings.append(
+                "Model returned Up/Down gene lists without a separate Explanation line in direct mode; "
+                "pass enable_thinking=True to capture CellType/Vivo-9B's mechanistic reasoning trace."
+            )
         return {
             "mode": "predict_and_explain",
             "model": self.config.served_model,
@@ -594,8 +609,10 @@ class Vivo9BEngine:
             "enable_thinking": enable_thinking,
             "up_genes": up_list,
             "down_genes": dn_list,
-            "explanation": explanation,
+            "explanation": eff_explanation,
+            "explanation_source": explanation_source,
             "reasoning_trace": reasoning_trace,
+            "warnings": warnings,
             "pi80_available": False,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             "suggested_next_steps": build_next_steps(
