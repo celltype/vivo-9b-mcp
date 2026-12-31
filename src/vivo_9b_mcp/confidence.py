@@ -105,8 +105,36 @@ def clear_calibrator_cache() -> None:
     _CACHED_CALIBRATORS.clear()
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant {token!r} is not allowed in calibrator JSON")
+
+
+def _is_finite_number(val: Any) -> bool:
+    return type(val) in (int, float) and math.isfinite(float(val))
+
+
 def _is_finite_nonneg_number(val: Any) -> bool:
-    return type(val) in (int, float) and math.isfinite(float(val)) and float(val) >= 0.0
+    return _is_finite_number(val) and float(val) >= 0.0
+
+
+def _clamp_finite(val: float, lo: float = 0.0, hi: float = 1.0, *, default: float = 0.0) -> float:
+    if type(val) not in (int, float) or not math.isfinite(float(val)):
+        return default
+    return max(lo, min(hi, float(val)))
+
+
+def _safe_rms(arr: np.ndarray) -> float:
+    """Overflow-safe RMS norm (avoids `arr ** 2` overflowing float64 at ~1e154)."""
+    if arr.size == 0:
+        return 0.0
+    if not bool(np.all(np.isfinite(arr))):
+        return float("nan")
+    scale = float(np.max(np.abs(arr)))
+    if scale == 0.0:
+        return 0.0
+    scaled = arr / scale
+    val = scale * float(np.sqrt(np.mean(scaled * scaled)))
+    return val if math.isfinite(val) else float("nan")
 
 
 def _validate_and_merge_section(
@@ -203,7 +231,10 @@ def resolve_calibrator(path: Path | None = None) -> tuple[dict[str, Any], bool, 
             cache_key = (str(target.resolve()), st.st_mtime_ns)
             data = _CACHED_CALIBRATORS.get(cache_key)
             if data is None:
-                loaded = json.loads(target.read_text(encoding="utf-8"))
+                loaded = json.loads(
+                    target.read_text(encoding="utf-8"),
+                    parse_constant=_reject_json_constant,
+                )
                 normalized = _validate_and_normalize_calibrator(loaded)
                 if normalized is not None:
                     _CACHED_CALIBRATORS[cache_key] = normalized
@@ -509,14 +540,22 @@ def dequantize_panel_with_logprobs(
     out: dict[str, float] = {}
     applied = False
     for g, raw_val in predictions_raw.items():
+        if not _is_finite_number(raw_val):
+            out[g] = 0.0
+            continue
         gv = float(raw_val)
         st = logprob_stats.get(g)
         if not isinstance(st, dict) or abs(gv) > max_abs_delta:
             out[g] = round(gv, 4)
             continue
-        p_up = float(st.get("p_up", 0.0))
-        p_dn = float(st.get("p_down", 0.0))
-        p_net = max(-1.0, min(1.0, p_up - p_dn))
+        raw_up = st.get("p_up", 0.0)
+        raw_dn = st.get("p_down", 0.0)
+        if not (_is_finite_number(raw_up) and _is_finite_number(raw_dn)):
+            out[g] = round(gv, 4)
+            continue
+        p_up = float(raw_up)
+        p_dn = float(raw_dn)
+        p_net = _clamp_finite(p_up - p_dn, -1.0, 1.0, default=0.0)
         ev = zero_step_scale * p_net if abs(gv) < 1e-6 else abs(gv) * p_net
         out[g] = round(float(ev), 4)
         applied = True
@@ -624,9 +663,40 @@ def assess_panel_confidence(
             "signals": {},
         }
 
-    y_hat = np.array([float(predictions_raw.get(g, 0.0)) for g in panel], dtype=np.float64)
-    pred_rms = float(np.sqrt(np.mean(y_hat**2)))
+    def _fail_closed_invalid(reason: str) -> dict[str, Any]:
+        return {
+            "predicted_activity": "inert",
+            "epistemic_confidence": "insufficient_evidence",
+            "confidence_score": 0.0,
+            "pi80_available": False,
+            "pi80_calibrated": False,
+            "calibration_status": "invalid_non_finite_input",
+            "calibrator_source": cal.get("calibrator_source", "uncalibrated_heuristic_fallback"),
+            "calibrator_warning": cal_warning,
+            "intervals_target": intervals_target,
+            "confidence_rationale": reason,
+            "gene_intervals_80": {},
+            "gene_halfwidth_80": {},
+            "signals": {"non_finite_input_rejected": True},
+        }
+
+    if type(n_shots) is not int or n_shots < 0:
+        return _fail_closed_invalid("Invalid non-integer or negative n_shots; failing closed.")
+
+    raw_vals: list[float] = []
+    for g in panel:
+        v = predictions_raw.get(g, 0.0)
+        if not _is_finite_number(v):
+            return _fail_closed_invalid("Non-finite prediction value detected; failing closed.")
+        raw_vals.append(float(v))
+    if any(not _is_finite_number(v) for v in predictions_raw.values()):
+        return _fail_closed_invalid("Non-finite prediction value detected; failing closed.")
+
+    y_hat = np.array(raw_vals, dtype=np.float64)
+    pred_rms = _safe_rms(y_hat)
     pred_max_abs = float(np.max(np.abs(y_hat)))
+    if not (math.isfinite(pred_rms) and math.isfinite(pred_max_abs)):
+        return _fail_closed_invalid("Non-finite prediction norm detected; failing closed.")
 
     act_th = cal["activity_thresholds_rms"]
     if pred_rms < float(act_th["inert"]) and pred_max_abs < 0.15:
@@ -646,12 +716,19 @@ def assess_panel_confidence(
     if parsed_samples and len(parsed_samples) >= 2:
         for sp in parsed_samples:
             if isinstance(sp, dict) and all(g in sp for g in panel):
-                rmat_list.append([float(sp[g]) for g in panel])
+                row_sp: list[float] = []
+                for g in panel:
+                    if not _is_finite_number(sp[g]):
+                        return _fail_closed_invalid("Non-finite rollout sample value detected; failing closed.")
+                    row_sp.append(float(sp[g]))
+                rmat_list.append(row_sp)
     has_rollouts = len(rmat_list) >= 2
     if has_rollouts:
         rmat = np.asarray(rmat_list, dtype=np.float64)
         r_std = np.std(rmat, axis=0, ddof=1)
         r_mean = np.mean(rmat, axis=0)
+        if not (bool(np.all(np.isfinite(r_std))) and bool(np.all(np.isfinite(r_mean)))):
+            return _fail_closed_invalid("Rollout dispersion overflowed to non-finite values; failing closed.")
         corrs = [
             _safe_pearson(rmat[i], rmat[j])
             for i in range(rmat.shape[0])
@@ -664,10 +741,15 @@ def assess_panel_confidence(
         ]
         rollout_corr_agree: float | None = float(np.mean(corrs))
         rollout_cos_agree: float | None = float(np.mean(coss))
-        noise_rms: float | None = float(np.sqrt(np.mean(r_std**2)))
-        ens_rms = float(np.sqrt(np.mean(r_mean**2)))
+        noise_rms: float | None = _safe_rms(r_std)
+        ens_rms = _safe_rms(r_mean)
         rollout_snr: float | None = ens_rms / (noise_rms + 0.05)
         rel_r_std: float | None = noise_rms / (ens_rms + 0.08)
+        if not all(
+            math.isfinite(x)
+            for x in (rollout_corr_agree, rollout_cos_agree, noise_rms, ens_rms, rollout_snr, rel_r_std)
+        ):
+            return _fail_closed_invalid("Non-finite rollout agreement metric detected; failing closed.")
     else:
         r_std = None
         rollout_corr_agree = None
@@ -677,25 +759,57 @@ def assess_panel_confidence(
         rel_r_std = None
 
     lp = logprob_stats or {}
-    h_nums = [float(lp[g]["h_num"]) for g in panel if g in lp and "h_num" in lp[g]]
-    p_dirs = [float(lp[g]["p_emit_dir"]) for g in panel if g in lp and "p_emit_dir" in lp[g]]
-    has_logprobs = len(h_nums) >= max(1, n_genes // 2)
+    h_nums: list[float] = []
+    p_dirs: list[float] = []
+    for g in panel:
+        if g in lp and isinstance(lp[g], dict):
+            if "h_num" in lp[g]:
+                if not _is_finite_number(lp[g]["h_num"]):
+                    return _fail_closed_invalid("Non-finite logprob entropy detected; failing closed.")
+                h_nums.append(float(lp[g]["h_num"]))
+            if "p_emit_dir" in lp[g]:
+                if not _is_finite_number(lp[g]["p_emit_dir"]):
+                    return _fail_closed_invalid("Non-finite logprob directional probability detected; failing closed.")
+                p_dirs.append(float(lp[g]["p_emit_dir"]))
+    has_logprobs = len(h_nums) >= max(1, n_genes // 2) and len(p_dirs) >= max(1, n_genes // 2)
     mean_h_num = float(np.mean(h_nums)) if has_logprobs else None
     mean_p_dir = float(np.mean(p_dirs)) if has_logprobs else None
+    if has_logprobs and not (math.isfinite(mean_h_num or 0.0) and math.isfinite(mean_p_dir or 0.0)):
+        return _fail_closed_invalid("Logprob statistics overflowed to non-finite values; failing closed.")
 
     has_state_a = isinstance(delta_state_a, dict) and len(delta_state_a) > 0
-    y_a = np.array([float(delta_state_a.get(g, 0.0)) for g in panel], dtype=np.float64) if has_state_a else None
-    state_a_rms = float(np.sqrt(np.mean(y_a**2))) if y_a is not None else 0.0
+    if has_state_a:
+        assert delta_state_a is not None
+        if any(not _is_finite_number(v) for v in delta_state_a.values()):
+            return _fail_closed_invalid("Non-finite State A delta detected; failing closed.")
+        y_a = np.array([float(delta_state_a.get(g, 0.0)) for g in panel], dtype=np.float64)
+        state_a_rms = _safe_rms(y_a)
+        if not math.isfinite(state_a_rms):
+            return _fail_closed_invalid("Non-finite State A RMS detected; failing closed.")
+    else:
+        y_a = None
+        state_a_rms = 0.0
 
     shot_scales: list[float] = []
     if shots_deltas and len(shots_deltas) >= 5:
         for sd in shots_deltas:
             if isinstance(sd, dict):
-                vals = np.array([float(sd.get(g, 0.0)) for g in panel if g in sd], dtype=np.float64)
+                sd_vals: list[float] = []
+                for g in panel:
+                    if g in sd:
+                        if not _is_finite_number(sd[g]):
+                            return _fail_closed_invalid("Non-finite shot delta detected; failing closed.")
+                        sd_vals.append(float(sd[g]))
+                vals = np.array(sd_vals, dtype=np.float64)
                 if vals.size >= 3:
-                    shot_scales.append(float(np.sqrt(np.mean(vals**2))))
+                    rms_sd = _safe_rms(vals)
+                    if not math.isfinite(rms_sd):
+                        return _fail_closed_invalid("Shot delta RMS overflowed to non-finite value; failing closed.")
+                    shot_scales.append(rms_sd)
     pred_mad = float(np.median(np.abs(y_hat - np.median(y_hat)))) * 1.4826
     sa_mad = float(np.median(np.abs(y_a - np.median(y_a)))) * 1.4826 if y_a is not None else 0.0
+    if not (math.isfinite(pred_mad) and math.isfinite(sa_mad)):
+        return _fail_closed_invalid("Non-finite MAD scale detected; failing closed.")
     sc = cal["conformal"]["sigma_coeffs"]
     floor_s = float(sc["assay_scale_floor"])
 
@@ -709,6 +823,8 @@ def assess_panel_confidence(
     else:
         assay_scale = max(floor_s, max(pred_rms, pred_mad))
         scale_status = "uncalibrated_no_assay_scale"
+    if not math.isfinite(assay_scale):
+        return _fail_closed_invalid("Assay scale overflowed to non-finite value; failing closed.")
 
     calibration_status = scale_status if is_valid_cal else "uncalibrated_default_fallback"
 
@@ -727,13 +843,19 @@ def assess_panel_confidence(
         yh_g = float(y_hat[i])
         rstd_g = float(r_std[i]) if r_std is not None else (0.10 * assay_scale)
         h_g = float((lp.get(g) or {}).get("h_num", 0.0)) if has_logprobs else 0.0
-        sig_g = math.sqrt(
-            (float(sc["assay_scale"]) * assay_scale) ** 2
-            + (float(sc["rollout_std"]) * rstd_g) ** 2
-            + (float(sc["abs_pred"]) * abs(yh_g)) ** 2
-            + (float(sc.get("logprob_h_scale", 0.15)) * h_g * assay_scale) ** 2
+        t_h = float(sc.get("logprob_h_scale", 0.15)) * h_g * assay_scale
+        if not math.isfinite(t_h):
+            return _fail_closed_invalid("Conformal interval width overflowed to non-finite value; failing closed.")
+        sig_g = math.hypot(
+            float(sc["assay_scale"]) * assay_scale,
+            float(sc["rollout_std"]) * rstd_g,
+            float(sc["abs_pred"]) * abs(yh_g),
+            t_h,
         )
-        hw = round(q80 * sig_g, 3)
+        raw_hw = q80 * sig_g
+        if not (math.isfinite(sig_g) and math.isfinite(raw_hw) and math.isfinite(yh_g - raw_hw) and math.isfinite(yh_g + raw_hw)):
+            return _fail_closed_invalid("Conformal interval width overflowed to non-finite value; failing closed.")
+        hw = round(raw_hw, 3)
         gene_halfwidth_80[g] = hw
         gene_intervals_80[g] = [round(yh_g - hw, 3), round(yh_g + hw, 3)]
 
@@ -768,8 +890,10 @@ def assess_panel_confidence(
                 + float(sw["shots_bonus_cap"]) * shots_term
             )
 
+        if not math.isfinite(raw_s):
+            return _fail_closed_invalid("Non-finite confidence score detected; failing closed.")
         th = cal["tier_thresholds"]
-        conf_score = max(0.0, min(1.0, raw_s))
+        conf_score = _clamp_finite(raw_s, 0.0, 1.0, default=0.0)
         cap_at_medium = (not has_rollouts) and (not has_state_a) and (n_shots < 5)
         if conf_score >= float(th["high"]) and not cap_at_medium:
             epistemic_confidence = "high"
@@ -873,11 +997,33 @@ def assess_deg_health(
     hk_cnt = sum(1 for g in all_genes if is_housekeeping_gene(g))
     hk_frac = float(hk_cnt) / float(max(1, n_total))
 
-    mean_cons = (
-        float(np.mean([float(r.get("consensus", 1.0)) for r in (up_consensus[:20] + down_consensus[:20])]))
-        if all_genes
-        else 0.0
-    )
+    top_rows = up_consensus[:20] + down_consensus[:20]
+    raw_cons_vals: list[float] = []
+    non_finite_cons = False
+    for r in top_rows:
+        cv = r.get("consensus", 1.0)
+        if not _is_finite_number(cv):
+            non_finite_cons = True
+            break
+        raw_cons_vals.append(float(cv))
+    mean_cons = float(np.mean(raw_cons_vals)) if raw_cons_vals else 0.0
+    if non_finite_cons or not math.isfinite(mean_cons):
+        return {
+            "epistemic_confidence": "insufficient_evidence",
+            "confidence_score": 0.0,
+            "pi80_available": False,
+            "pi80_calibrated": False,
+            "calibration_status": "invalid_non_finite_input",
+            "n_up": len(up_genes),
+            "n_down": len(dn_genes),
+            "valid_up_samples": len(raw_up_lists),
+            "valid_down_samples": len(raw_down_lists),
+            "raw_up_down_collision_frac": round(collision_frac, 4),
+            "housekeeping_frac": round(hk_frac, 4),
+            "top20_mean_consensus": 0.0,
+            "warnings": ["Non-finite DEG consensus value detected; failing closed."],
+            "biological_support": bio,
+        }
 
     missing_up = len(raw_up_lists) == 0
     missing_dn = len(raw_down_lists) == 0
@@ -900,26 +1046,30 @@ def assess_deg_health(
         tier = "insufficient_evidence"
         score = 0.0
     else:
-        score = (
+        raw_deg_score = (
             0.55 * mean_cons
             + 0.25 * (1.0 - min(1.0, collision_frac * 2.0))
             + 0.20 * (1.0 if n_total >= 5 else 0.4)
         )
         if not is_ribo_pert and hk_frac > 0.25:
-            score -= 0.35
+            raw_deg_score -= 0.35
         if missing_up or missing_dn:
-            score = min(score, 0.35)
-        score = max(0.0, min(1.0, score))
-        if missing_up or missing_dn:
-            tier = "low"
-        elif min_dir_samples < 2 and score >= 0.62:
-            tier = "medium"
-        elif score >= 0.62:
-            tier = "high"
-        elif score >= 0.36:
-            tier = "medium"
+            raw_deg_score = min(raw_deg_score, 0.35)
+        if not math.isfinite(raw_deg_score):
+            tier = "insufficient_evidence"
+            score = 0.0
         else:
-            tier = "low"
+            score = _clamp_finite(raw_deg_score, 0.0, 1.0, default=0.0)
+            if missing_up or missing_dn:
+                tier = "low"
+            elif min_dir_samples < 2 and score >= 0.62:
+                tier = "medium"
+            elif score >= 0.62:
+                tier = "high"
+            elif score >= 0.36:
+                tier = "medium"
+            else:
+                tier = "low"
 
     return {
         "epistemic_confidence": tier,

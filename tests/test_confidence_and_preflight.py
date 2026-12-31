@@ -273,3 +273,81 @@ def test_preflight_blocks_intervention_ensembl_cross_state_both_and_bad_control_
     )
     assert pbmc_pf["built_custom_context"]["default_modality"] == "Cytokine stimulation"
     assert pbmc_pf["built_custom_context"]["cell_type"] == "Human PBMC"
+
+
+def test_nan_and_inf_inputs_fail_closed_in_panel_and_deg_confidence(tmp_path: Path) -> None:
+    """Non-finite predictions, State A deltas, rollouts, calibrator JSON, or DEG consensus fail closed."""
+    clear_calibrator_cache()
+
+    nan_panel = assess_panel_confidence(
+        intervention="STAT1",
+        panel=["ISG15", "MX1"],
+        predictions_raw={"ISG15": float("nan"), "MX1": 0.4},
+    )
+    assert nan_panel["predicted_activity"] == "inert"
+    assert nan_panel["epistemic_confidence"] == "insufficient_evidence"
+    assert nan_panel["confidence_score"] == 0.0
+    assert nan_panel["pi80_available"] is False
+    assert nan_panel["pi80_calibrated"] is False
+    assert json.dumps(nan_panel, allow_nan=False)
+
+    inf_state_a = assess_panel_confidence(
+        intervention="STAT1",
+        panel=["ISG15", "MX1"],
+        predictions_raw={"ISG15": 0.5, "MX1": -0.3},
+        delta_state_a={"ISG15": float("inf"), "MX1": 0.2},
+    )
+    assert inf_state_a["epistemic_confidence"] == "insufficient_evidence"
+    assert inf_state_a["confidence_score"] == 0.0
+    assert inf_state_a["pi80_available"] is False
+    assert json.dumps(inf_state_a, allow_nan=False)
+
+    nan_cal_file = tmp_path / "nan_cal.json"
+    nan_cal_file.write_text(
+        '{"calibrator_model": "vivo-9b", "conformal": {"sigma_coeffs": {"assay_scale": 0.5, '
+        '"rollout_std": 1.0, "abs_pred": 0.2, "assay_scale_floor": 0.1}, '
+        '"q80_by_regime": {"zero_shot_singles": NaN, "few_shot_singles": 2.0, "cross_state": 2.0}}}',
+        encoding="utf-8",
+    )
+    cal, is_valid, _warn = resolve_calibrator(nan_cal_file)
+    assert is_valid is False
+    assert json.dumps(cal, allow_nan=False)
+
+    nan_deg = assess_deg_health(
+        intervention="STAT1",
+        up_consensus=[{"gene": "ISG15", "consensus": float("nan")}],
+        down_consensus=[{"gene": "MKI67", "consensus": 0.8}],
+        raw_up_lists=[["ISG15"], ["ISG15"]],
+        raw_down_lists=[["MKI67"], ["MKI67"]],
+    )
+    assert nan_deg["epistemic_confidence"] == "insufficient_evidence"
+    assert nan_deg["confidence_score"] == 0.0
+    assert nan_deg["pi80_available"] is False
+    assert json.dumps(nan_deg, allow_nan=False)
+
+    # Incomplete logprob_stats (missing p_emit_dir), overflowed huge values, and non-int n_shots must stay JSON-safe
+    partial_lp = assess_panel_confidence(
+        intervention="STAT1",
+        panel=["ISG15", "MX1"],
+        predictions_raw={"ISG15": 0.5, "MX1": -0.3},
+        logprob_stats={"ISG15": {"h_num": 0.2}, "MX1": {"h_num": 0.2}},
+    )
+    assert json.dumps(partial_lp, allow_nan=False)
+
+    huge_lp = assess_panel_confidence(
+        intervention="STAT1",
+        panel=["ISG15", "MX1"],
+        predictions_raw={"ISG15": 0.5, "MX1": -0.3},
+        logprob_stats={"ISG15": {"h_num": 1e200, "p_emit_dir": 0.9}, "MX1": {"h_num": 1e200, "p_emit_dir": 0.9}},
+    )
+    assert json.dumps(huge_lp, allow_nan=False)
+
+    huge_deg = assess_deg_health(
+        intervention="STAT1",
+        up_consensus=[{"gene": "ISG15", "consensus": 1e308}, {"gene": "MX1", "consensus": 1e308}],
+        down_consensus=[],
+        raw_up_lists=[["ISG15", "MX1"]],
+        raw_down_lists=[[]],
+    )
+    assert huge_deg["epistemic_confidence"] == "insufficient_evidence"
+    assert json.dumps(huge_deg, allow_nan=False)
