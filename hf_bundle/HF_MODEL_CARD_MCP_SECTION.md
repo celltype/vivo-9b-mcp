@@ -20,4 +20,4 @@ vivo-9b-mcp --vllm-url http://127.0.0.1:8000/v1 --transport http --port 8080
 - **Zero-dependency script:** run `python3 vivo_9b_quickstart.py --intervention STAT1 --context K562` against your local vLLM server.
 - **Agent skill:** load `SKILL.md` into your agent so it automatically uses `optimal_rrf8`, `preflight_assay`, and honest calibration checks.
 
-> **Commercial licensing or hosted multi-step workflows:** `CellType/Vivo-9B` is open-weights, non-commercial (`celltype-vivo-nc-research-1.0`), and non-agentic. Visit [celltype.com/vivo](https://celltype.com/vivo) or contact `legal@celltype.com`.
+> **Hosted frontier models or managed workflows:** `CellType/Vivo-9B` is open-weights under Apache 2.0 (`Apache-2.0`) and non-agentic. For hosted `Vivo-27B` / `Vivo-Myllia`, visit [celltype.com/vivo](https://celltype.com/vivo) or contact `legal@celltype.com`.

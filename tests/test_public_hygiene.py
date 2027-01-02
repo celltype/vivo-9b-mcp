@@ -47,7 +47,8 @@ def test_public_release_hygiene_and_license_attribution() -> None:
     license_txt = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
     notice_txt = (REPO_ROOT / "NOTICE").read_text(encoding="utf-8")
     assert "MIT License" in license_txt
-    assert "celltype-vivo-nc-research-1.0" in license_txt
+    assert "Apache-2.0" in license_txt
+    assert "celltype-vivo-nc-research-1.0" not in license_txt
     assert "Qwen/Qwen3.5-9B" in notice_txt
     assert "Alibaba Cloud" in notice_txt
     assert "legal@celltype.com" in notice_txt

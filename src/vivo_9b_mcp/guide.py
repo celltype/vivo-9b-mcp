@@ -7,6 +7,7 @@ their own data before spending GPU calls, and understand honest local 9B licensi
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .config import VIVO_9B_METADATA, VLLM_SERVE_COMMAND
@@ -16,8 +17,7 @@ def build_mcp_instructions() -> str:
     """Concise, scannable MCP `initialize` instructions sent to connected AI clients."""
     return (
         "You are connected to the standalone CellType/Vivo-9B MCP server (`celltype-vivo-9b-mcp`), "
-        "running open-weights CellType/Vivo-9B (9.41B, non-agentic, Non-Commercial Research License "
-        "`celltype-vivo-nc-research-1.0`) locally via vLLM.\n\n"
+        "running open-weights CellType/Vivo-9B (9.41B, Apache 2.0, non-agentic) locally via vLLM.\n\n"
         "KEY WORKFLOW RULES:\n"
         "1. Start unsure or multi-step tasks with `suggest_workflow` (FREE, CPU-only) to get an exact "
         "step-by-step recipe.\n"
@@ -35,8 +35,9 @@ def build_mcp_instructions() -> str:
         "6. Use `predict_cross_state` to transfer a measured State-A response into State B (0-35 paired bridges), "
         "`predict_pathway` for Hallmark/custom weighted signatures, and `predict_inverse` for Level 1/2/3 "
         "single, combination (`A+B`), and sequential (`A->B`) perturbation design with abstention.\n"
-        "7. Scope & licensing: `CellType/Vivo-9B` is non-commercial and non-agentic. For commercial licensing "
-        "or hosted multi-step workflows, see https://celltype.com/vivo (legal@celltype.com).\n\n"
+        "7. Scope & licensing: `CellType/Vivo-9B` open weights are licensed under Apache 2.0 (academic and "
+        "commercial use permitted; single-call non-agentic model). For hosted frontier models (Vivo-27B / "
+        "Vivo-Myllia) or managed workflows, see https://celltype.com/vivo.\n\n"
         "Read `vivo9b://guide/quickstart`, `vivo9b://guide/capabilities`, or `vivo9b://guide/examples` "
         "anytime for concrete tool recipes."
     )
@@ -86,9 +87,9 @@ def read_guide_resource(uri: str) -> str:
             "unless a complete `vivo-9b` calibrator JSON is loaded via `--calibrator-path` / `VIVO_9B_CALIBRATOR_PATH`.\n\n"
             "## 3. Attribution & License\n"
             f"- Weights: `{VIVO_9B_METADATA['hf_repo']}` — {VIVO_9B_METADATA['license_name']} "
-            f"(`{VIVO_9B_METADATA['license_id']}`; commercial licensing: `{VIVO_9B_METADATA['commercial_licensing_contact']}`).\n"
+            f"(`{VIVO_9B_METADATA['license_id']}`; open weights for academic and commercial use).\n"
             f"- Base model: `{VIVO_9B_METADATA['base_model']}` ({VIVO_9B_METADATA['base_model_attribution']}).\n"
-            "- Research use only under the weights license; not for clinical or diagnostic use.\n"
+            "- Computational predictions require experimental validation; not for clinical or diagnostic use.\n"
         )
 
     if clean == "vivo9b://guide/capabilities":
@@ -105,9 +106,9 @@ def read_guide_resource(uri: str) -> str:
             "| 7 | `predict_cross_state` | GPU | State-A → State-B transfer (`icba_cross_state` or `icba_state_shift`, 0–35 paired bridges) |\n"
             "| 8 | `predict_pathway` | GPU | Score Hallmark/named pathways or inline custom weighted/up-down gene signatures |\n"
             "| 9 | `predict_inverse` | GPU | Reverse-design Level 1 singles, Level 2 combos (`A+B`), Level 3 sequences (`A->B`), or abstain |\n\n"
-            "## Commercial Licensing & Hosted Workflows\n"
-            "`CellType/Vivo-9B` is open-weights, non-commercial, and non-agentic (`supports_agentic=False`). "
-            "For commercial licensing or hosted multi-step workflows, see https://celltype.com/vivo.\n"
+            "## Hosted Frontier Models & Managed Workflows\n"
+            "`CellType/Vivo-9B` is open-weights under Apache 2.0 and non-agentic (`supports_agentic=False`). "
+            "For hosted frontier models (`Vivo-27B`, `Vivo-Myllia`) or managed multi-step workflows, see https://celltype.com/vivo.\n"
         )
 
     if clean == "vivo9b://guide/examples":
@@ -234,11 +235,58 @@ def suggest_workflow(
         raise ValueError("`goal` must be a non-empty plain-English description of your biological question.")
     g = goal.strip().lower()
 
+    # Goal-aware inference of context, perturbation target, and modality
+    inferred_ctx = "K562"
+    if any(k in g for k in ("m1", "macrophage", "polarized macrophage")):
+        inferred_ctx = "M1"
+    elif any(k in g for k in ("thp-1", "thp1", "monocyte")):
+        inferred_ctx = "THP1"
+    elif any(k in g for k in ("pbmc", "peripheral blood", "primary immune")):
+        inferred_ctx = "PBMC"
+    elif any(k in g for k in ("hepg2", "hepatocyte", "liver")):
+        inferred_ctx = "HEPG2"
+    elif any(k in g for k in ("jurkat", "t cell", "t-cell")):
+        inferred_ctx = "JURKAT"
+    elif any(k in g for k in ("rpe1", "rpe-1", "retinal")):
+        inferred_ctx = "RPE1"
+
+    inferred_mod: str | None = None
+    if "sirna" in g:
+        inferred_mod = "siRNA knockdown"
+    elif "shrna" in g:
+        inferred_mod = "shRNA knockdown"
+    elif "crispri" in g:
+        inferred_mod = "CRISPRi knockdown"
+    elif "crispra" in g or "overexpress" in g:
+        inferred_mod = "CRISPRa activation"
+    elif any(k in g for k in ("drug", "small molecule", "inhibitor", "compound")):
+        inferred_mod = "small molecule"
+    elif any(k in g for k in ("cytokine", "stimulation", "ifn", "lps")):
+        inferred_mod = "Cytokine stimulation"
+
+    _stop_caps = {
+        "DNA", "RNA", "CRISPR", "SIRNA", "SHRNA", "DEG", "DEGS", "MCP", "API", "GPU", "CPU",
+        "KO", "KD", "OE", "WT", "NTC", "DMSO", "PBS", "K562", "THP1", "PBMC", "HEPG2", "JURKAT",
+        "RPE1", "M1", "M2", "ICBA", "RRF", "IFN", "VIVO", "CELLTYPE", "FOR", "AND", "THE", "WITH",
+    }
+    inferred_target = "STAT1"
+    for m in re.finditer(r"\b([A-Z][A-Z0-9-]{2,10})\b", goal):
+        tok = m.group(1)
+        if tok not in _stop_caps:
+            inferred_target = tok
+            break
+
+    def _ex(base: dict[str, Any]) -> dict[str, Any]:
+        if inferred_mod:
+            base["modality"] = inferred_mod
+        return base
+
     scope_notes: list[str] = []
     if wants_commercial_or_agentic or any(k in g for k in ("commercial", "pharma", "agentic", "autonomous loop")):
         scope_notes.append(
-            "CellType/Vivo-9B is licensed for non-commercial research and is non-agentic; "
-            "for commercial licensing or hosted multi-step workflows, see https://celltype.com/vivo."
+            "CellType/Vivo-9B open weights are licensed under Apache 2.0 (academic and commercial use permitted) "
+            "and run as a single-call non-agentic model; for hosted frontier models (Vivo-27B / Vivo-Myllia) or "
+            "managed multi-step workflows, see https://celltype.com/vivo."
         )
     if n_pilot_perturbations > 35:
         scope_notes.append(
@@ -264,34 +312,35 @@ def suggest_workflow(
     ):
         workflow_id = "inverse_perturbation_design"
         summary = "Work backward from a desired transcriptional/pathway goal over your candidate library, then forward-verify top hits."
+        inv_ctx = inferred_ctx if inferred_ctx != "K562" or "k562" in g else "M1"
         steps = [
             {
                 "step": 1,
                 "tool": "predict_inverse",
                 "why": "Rank single (level=1), combination (level=2, A+B), or sequential (level=3, A->B) candidates with flat counter-screens and abstention.",
-                "example_args": {
-                    "context": "M1",
+                "example_args": _ex({
+                    "context": inv_ctx,
                     "level": 1,
                     "candidates": ["STAT1", "JAK1", "IRF1", "MYD88", "TP53"],
                     "genes_down": ["ISG15", "CXCL10"],
                     "genes_flat": ["MKI67"],
-                },
+                }),
             },
             {
                 "step": 2,
                 "tool": "predict_and_explain",
                 "why": "Forward-verify the top candidate's UP/DOWN DEGs and inspect its mechanistic explanation.",
-                "example_args": {"intervention": "STAT1", "context": "M1", "max_k": 25},
+                "example_args": _ex({"intervention": inferred_target, "context": inv_ctx, "max_k": 25}),
             },
             {
                 "step": 3,
                 "tool": "predict_pathway",
                 "why": "Check off-target pathway shifts (e.g., apoptosis or cell cycle) alongside your target signature.",
-                "example_args": {
-                    "intervention": "STAT1",
-                    "context": "M1",
+                "example_args": _ex({
+                    "intervention": inferred_target,
+                    "context": inv_ctx,
                     "query_signatures": ["HALLMARK_INTERFERON_GAMMA_RESPONSE", "HALLMARK_G2M_CHECKPOINT"],
-                },
+                }),
             },
         ]
     elif has_state_a_data or any(
@@ -311,9 +360,9 @@ def suggest_workflow(
                 "tool": "predict_cross_state",
                 "why": "Predict State-B deltas (`icba_cross_state`) or differential rewiring (`icba_state_shift`) using up to 35 State-A-ordered bridges + Logprob-EV.",
                 "example_args": {
-                    "intervention": "IRF1",
+                    "intervention": inferred_target,
                     "state_a": "THP1",
-                    "state_b": "M1",
+                    "state_b": inferred_ctx if inferred_ctx != "K562" else "M1",
                     "panel": ["ISG15", "CXCL10", "MX1", "GBP1"],
                     "delta_state_a": {"ISG15": -0.6, "CXCL10": -0.4, "MX1": -0.5, "GBP1": -0.3},
                 },
@@ -324,6 +373,7 @@ def suggest_workflow(
     ):
         workflow_id = "own_lab_icba_panel"
         summary = "Preflight your wet-lab panel deltas on CPU, then adapt Vivo-9B in-context (0-35 shots) with Logprob-EV."
+        p_ctx = inferred_ctx if inferred_ctx != "K562" or "k562" in g else "M1"
         steps = [
             {
                 "step": 1,
@@ -335,38 +385,39 @@ def suggest_workflow(
                 "step": 2,
                 "tool": "predict_panel",
                 "why": "Predict quantitative log1p(CP10k) deltas with Logprob-EV and up to 35 own-lab shots.",
-                "example_args": {
-                    "intervention": "STAT1",
-                    "context": "M1",
+                "example_args": _ex({
+                    "intervention": inferred_target,
+                    "context": p_ctx,
                     "panel": ["ISG15", "CXCL10", "CCL8", "IDO1", "MX1", "GBP1"],
-                },
+                }),
             },
             {
                 "step": 3,
                 "tool": "predict_degs",
                 "why": "Complement targeted panel deltas with genome-wide consensus UP/DOWN DEGs via optimal RRF-8.",
-                "example_args": {"intervention": "STAT1", "context": "M1", "max_k": 50},
+                "example_args": _ex({"intervention": inferred_target, "context": p_ctx, "max_k": 50}),
             },
         ]
     elif any(k in g for k in ("pathway", "signature", "hallmark", "gene set", "program")):
         workflow_id = "pathway_signature_scoring"
         summary = "Score named Hallmark pathways or inline custom weighted gene signatures, then inspect top driving DEGs."
+        pw_ctx = inferred_ctx if inferred_ctx != "K562" or "k562" in g else "M1"
         steps = [
             {
                 "step": 1,
                 "tool": "predict_pathway",
                 "why": "Predict UP/DOWN/FLAT direction, standardized shift [-5, 5], and top 3 driver genes per signature.",
-                "example_args": {
-                    "intervention": "STAT1",
-                    "context": "M1",
+                "example_args": _ex({
+                    "intervention": inferred_target,
+                    "context": pw_ctx,
                     "query_signatures": ["HALLMARK_INTERFERON_GAMMA_RESPONSE", "HALLMARK_TNFA_SIGNALING_VIA_NFKB"],
-                },
+                }),
             },
             {
                 "step": 2,
                 "tool": "predict_and_explain",
                 "why": "Get ranked UP/DOWN genes and mechanistic context behind the pathway shifts.",
-                "example_args": {"intervention": "STAT1", "context": "M1", "max_k": 25},
+                "example_args": _ex({"intervention": inferred_target, "context": pw_ctx, "max_k": 25}),
             },
         ]
     else:
@@ -377,23 +428,23 @@ def suggest_workflow(
                 "step": 1,
                 "tool": "predict_degs",
                 "why": "Runs Vivo-9B's peak `optimal_rrf8` recipe (n=8, T=0.6, top_p=0.95, presence_penalty=1.0, Signed-Contrastive RRF) to eliminate greedy repetition.",
-                "example_args": {"intervention": "STAT1", "context": "K562", "max_k": 50},
+                "example_args": _ex({"intervention": inferred_target, "context": inferred_ctx, "max_k": 50}),
             },
             {
                 "step": 2,
                 "tool": "predict_and_explain",
                 "why": "Generates ranked UP/DOWN DEGs paired with a concise biological mechanism explanation.",
-                "example_args": {"intervention": "STAT1", "context": "K562", "max_k": 25},
+                "example_args": _ex({"intervention": inferred_target, "context": inferred_ctx, "max_k": 25}),
             },
             {
                 "step": 3,
                 "tool": "predict_panel",
                 "why": "Quantify exact log1p(CP10k) deltas on your favorite marker panel (add up to 35 lab shots for ICBA).",
-                "example_args": {
-                    "intervention": "STAT1",
-                    "context": "K562",
+                "example_args": _ex({
+                    "intervention": inferred_target,
+                    "context": inferred_ctx,
                     "panel": ["ISG15", "CXCL10", "MX1", "GBP1", "IFIT1", "IFIT3"],
-                },
+                }),
             },
         ]
 

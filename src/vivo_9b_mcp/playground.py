@@ -254,7 +254,7 @@ def render_playground_html(
     <div class="brand">
       <h1>CellType/Vivo-9B Local Playground</h1>
       <span class="pill" id="model-pill"></span>
-      <span class="pill">Non-Agentic · NC Research License</span>
+      <span class="pill">Open Weights · Apache 2.0 · Non-Agentic</span>
     </div>
     <div class="brand">
       <div id="token-wrap" style="display:none; align-items:center; gap:6px;">
@@ -299,8 +299,8 @@ def render_playground_html(
 
   <footer>
     <strong>CellType/Vivo-9B</strong> (9.41B, fine-tuned derivative of <code>Qwen/Qwen3.5-9B</code>, Apache 2.0) —
-    Weights governed by <code>celltype-vivo-nc-research-1.0</code> (research use only; not for clinical use).
-    MCP wrapper licensed under MIT. For commercial licensing or hosted multi-step workflows,
+    Open weights licensed under <code>Apache-2.0</code> (academic and commercial use permitted; not for clinical use).
+    MCP wrapper licensed under MIT. For hosted frontier models (Vivo-27B / Vivo-Myllia) or managed workflows,
     see <a href="https://celltype.com/vivo" target="_blank" rel="noopener noreferrer">celltype.com/vivo</a>.
   </footer>
 

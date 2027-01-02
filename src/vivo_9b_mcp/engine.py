@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 import time
 from typing import Any
 
@@ -40,15 +41,25 @@ from .prompts import (
     build_compact_singles_messages,
     build_cross_state_messages,
     build_deg_messages,
+    build_explanation_followup_messages,
     build_hf_card_deg_messages,
     build_icba_singles_messages,
     build_inverse_messages,
     build_pathway_messages,
     build_predict_and_explain_messages,
+    canonicalize_symbol,
+    check_inverse_preflight_abstention,
     chunk_panel,
     extract_panel_delta,
     extract_sibling_keys,
     extract_think,
+    filter_deg_gene_list,
+    filter_inverse_ranked_candidates,
+    infer_modality_for_intervention,
+    is_negative_control_intervention,
+    is_non_gene_drug_or_compound,
+    is_ungrounded_compound_code,
+    k562_tp53_context_warning,
     normalize_intervention,
     normalize_panel,
     parse_gene_list_strict,
@@ -61,6 +72,7 @@ from .prompts import (
     q1,
     resolve_context,
     rrf_fuse,
+    sanitize_reasoning_text,
     signed_contrastive_rrf,
     strip_think,
     target_baseline_bin,
@@ -355,6 +367,46 @@ class Vivo9BEngine:
         t0 = time.perf_counter()
         ctx = resolve_context(context)
         eff_modality = _resolve_modality(modality, ctx, hf_card=(prompt_schema == "hf_card"))
+        eff_modality, mod_auto_warn = infer_modality_for_intervention(pert, eff_modality)
+        if is_negative_control_intervention(pert):
+            return {
+                "mode": "predict_degs",
+                "model": self.config.served_model,
+                "intervention": pert,
+                "context": self._context_ref(context, ctx),
+                "modality": eff_modality,
+                "is_negative_control": True,
+                "prompt_schema": prompt_schema,
+                "sampling_preset": sampling_preset,
+                "recipe": {
+                    "enable_thinking": False,
+                    "max_k": eff_max_k,
+                    "num_samples": 0,
+                    "valid_up_samples": 0,
+                    "valid_down_samples": 0,
+                    "temperature": 0.0,
+                    "top_p": None,
+                    "presence_penalty": None,
+                    "consensus_method": eff_consensus,
+                },
+                "up_genes": [],
+                "down_genes": [],
+                "confidence": {
+                    "epistemic_confidence": "high",
+                    "confidence_score": 0.9,
+                    "pi80_available": False,
+                    "pi80_calibrated": False,
+                    "calibration_status": "negative_control_baseline",
+                    "n_up": 0,
+                    "n_down": 0,
+                    "warnings": [f"'{pert}' is a negative control / vehicle; expected differential expression is null."],
+                },
+                "pi80_available": False,
+                "calibration_status": "negative_control_baseline",
+                "warnings": [f"'{pert}' recognized as a negative control / vehicle."],
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "suggested_next_steps": [],
+            }
         base_ranked = list(ctx.get("baseline_genes_ranked") or [])
         u_set = {g.strip().upper() for g in (clean_universe or []) if g.strip()}
 
@@ -462,6 +514,25 @@ class Vivo9BEngine:
         else:
             up_cons, dn_cons = borda_consensus(raw_up_lists, raw_dn_lists, max_k=eff_max_k)
 
+        if strip_housekeeping:
+            preserve_set = set() if is_non_gene_drug_or_compound(pert) else {canonicalize_symbol(pert)}
+            up_keep, _ = filter_deg_gene_list(
+                [r["gene"] for r in up_cons],
+                strip_housekeeping=True,
+                preserve_targets=preserve_set,
+                max_per_paralog_family=6,
+            )
+            dn_keep, _ = filter_deg_gene_list(
+                [r["gene"] for r in dn_cons],
+                strip_housekeeping=True,
+                preserve_targets=preserve_set,
+                max_per_paralog_family=6,
+            )
+            up_by_g = {r["gene"]: r for r in up_cons}
+            dn_by_g = {r["gene"]: r for r in dn_cons}
+            up_cons = [up_by_g[g] for g in up_keep if g in up_by_g][:eff_max_k]
+            dn_cons = [dn_by_g[g] for g in dn_keep if g in dn_by_g][:eff_max_k]
+
         health = assess_deg_health(
             intervention=pert,
             up_consensus=up_cons,
@@ -540,6 +611,29 @@ class Vivo9BEngine:
         t0 = time.perf_counter()
         ctx = resolve_context(context)
         eff_modality = _resolve_modality(modality, ctx)
+        eff_modality, mod_auto_warn = infer_modality_for_intervention(pert, eff_modality)
+        if is_negative_control_intervention(pert):
+            return {
+                "mode": "predict_and_explain",
+                "model": self.config.served_model,
+                "intervention": pert,
+                "context": self._context_ref(context, ctx),
+                "modality": eff_modality,
+                "is_negative_control": True,
+                "enable_thinking": False,
+                "up_genes": [],
+                "down_genes": [],
+                "explanation": (
+                    f"{pert} is a vehicle / negative control intervention; no systematic differential expression "
+                    f"relative to matched control is expected in {ctx['cell_type']}."
+                ),
+                "explanation_source": "negative_control_baseline",
+                "reasoning_trace": None,
+                "warnings": [f"'{pert}' recognized as a negative control / vehicle."],
+                "pi80_available": False,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "suggested_next_steps": [],
+            }
         msgs = build_predict_and_explain_messages(
             intervention=pert,
             cell_type=ctx["cell_type"],
@@ -574,7 +668,7 @@ class Vivo9BEngine:
             raise RuntimeError(
                 f"CellType/Vivo-9B response was incomplete (finish_reason={ch.finish_reason!r})."
             )
-        parsed = parse_prediction_and_explanation(ch.text, max_k=max_k)
+        parsed = parse_prediction_and_explanation(ch.text, max_k=max_k, dedupe=True)
         if parsed is None:
             raise RuntimeError(
                 f"CellType/Vivo-9B returned an unparseable prediction+explanation for {pert!r}."
@@ -584,18 +678,58 @@ class Vivo9BEngine:
         if u_set:
             up_list = [g for g in up_list if g in u_set]
             dn_list = [g for g in dn_list if g in u_set]
+        if strip_housekeeping:
+            preserve_set = set() if is_non_gene_drug_or_compound(pert) else {canonicalize_symbol(pert)}
+            up_list, _ = filter_deg_gene_list(
+                up_list, strip_housekeeping=True, preserve_targets=preserve_set, max_per_paralog_family=6
+            )
+            dn_list, _ = filter_deg_gene_list(
+                dn_list, strip_housekeeping=True, preserve_targets=preserve_set, max_per_paralog_family=6
+            )
+            up_list, dn_list = up_list[:max_k], dn_list[:max_k]
 
-        reasoning_trace = extract_think(ch.text) if enable_thinking else None
-        if explanation:
+        reasoning_trace = sanitize_reasoning_text(extract_think(ch.text)) if enable_thinking else None
+        clean_exp = sanitize_reasoning_text(explanation) or ""
+        if clean_exp:
             explanation_source = "explicit_section"
-            eff_explanation = explanation
+            eff_explanation = clean_exp
         elif reasoning_trace:
             explanation_source = "reasoning_trace"
             eff_explanation = reasoning_trace
         else:
-            explanation_source = "omitted_direct_mode"
-            eff_explanation = ""
+            # Grounded 2nd-turn prose explanation when model emitted clean Up/Down without Explanation in direct mode
+            try:
+                expl_msgs = build_explanation_followup_messages(
+                    intervention=pert,
+                    cell_type=ctx["cell_type"],
+                    condition=ctx["condition"],
+                    modality=eff_modality,
+                    up_genes=up_list,
+                    down_genes=dn_list,
+                )
+                expl_ch = await self.client.complete(
+                    messages=expl_msgs,
+                    n=1,
+                    temperature=0.0,
+                    max_tokens=320,
+                    enable_thinking=False,
+                )
+                cand_exp = sanitize_reasoning_text(strip_think(expl_ch[0].text)) if expl_ch else None
+                if cand_exp and len(cand_exp) >= 20 and not re.search(r"(?im)^[ \t]*(?:up|down)\s*:", cand_exp):
+                    explanation_source = "grounded_followup"
+                    eff_explanation = cand_exp
+                else:
+                    explanation_source = "omitted_direct_mode"
+                    eff_explanation = ""
+            except Exception:
+                explanation_source = "omitted_direct_mode"
+                eff_explanation = ""
         warnings = _context_warnings(ctx)
+        if mod_auto_warn:
+            warnings.append(mod_auto_warn)
+        k562_warn = k562_tp53_context_warning(pert, ctx)
+        if k562_warn:
+            warnings.append(k562_warn)
         if explanation_source == "omitted_direct_mode":
             warnings.append(
                 "Model returned Up/Down gene lists without a separate Explanation line in direct mode; "
@@ -716,8 +850,82 @@ class Vivo9BEngine:
         t0 = time.perf_counter()
         ctx = resolve_context(context)
         eff_modality = _resolve_modality(modality, ctx)
+        eff_modality, mod_auto_warn = infer_modality_for_intervention(pert, eff_modality)
         max_len = MAX_PANEL_CHUNKED if auto_chunk else MAX_PANEL_DIRECT
         clean_panel = normalize_panel(panel, min_len=1, max_len=max_len)
+
+        if is_negative_control_intervention(pert):
+            zero_map = {g: 0.0 for g in clean_panel}
+            return {
+                "mode": "predict_panel",
+                "model": self.config.served_model,
+                "intervention": pert,
+                "context": self._context_ref(context, ctx),
+                "modality": eff_modality,
+                "is_negative_control": True,
+                "panel": clean_panel,
+                "units": "log1p(CP10k) delta (perturbed minus matched control)",
+                "n_shots_used": 0,
+                "n_shots_dropped": 0,
+                "shot_selection_method": "negative_control_fastpath",
+                "n_chunks": 1,
+                "logprob_ev_applied": False,
+                "predictions": dict(zero_map),
+                "predictions_raw": dict(zero_map),
+                "sample_std": None,
+                "confidence": {
+                    "predicted_activity": "inert",
+                    "epistemic_confidence": "high",
+                    "confidence_score": 0.9,
+                    "pi80_available": True,
+                    "pi80_calibrated": False,
+                    "calibration_status": "negative_control_baseline",
+                    "confidence_rationale": f"'{pert}' is a negative control / vehicle; expected differential expression is 0.0.",
+                    "gene_intervals_80": {g: [-0.08, 0.08] for g in clean_panel},
+                    "gene_halfwidth_80": {g: 0.08 for g in clean_panel},
+                },
+                "warnings": [f"'{pert}' recognized as a negative control / vehicle."],
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "suggested_next_steps": [],
+            }
+
+        if is_ungrounded_compound_code(pert, eff_modality) and not shots:
+            zero_map = {g: 0.0 for g in clean_panel}
+            return {
+                "mode": "predict_panel",
+                "model": self.config.served_model,
+                "intervention": pert,
+                "context": self._context_ref(context, ctx),
+                "modality": eff_modality,
+                "abstained": True,
+                "panel": clean_panel,
+                "units": "log1p(CP10k) delta (perturbed minus matched control)",
+                "n_shots_used": 0,
+                "n_shots_dropped": 0,
+                "shot_selection_method": "abstained_ungrounded_compound",
+                "n_chunks": 1,
+                "logprob_ev_applied": False,
+                "predictions": dict(zero_map),
+                "predictions_raw": dict(zero_map),
+                "sample_std": None,
+                "confidence": {
+                    "predicted_activity": "inert",
+                    "epistemic_confidence": "insufficient_evidence",
+                    "confidence_score": 0.0,
+                    "pi80_available": False,
+                    "pi80_calibrated": False,
+                    "calibration_status": "abstained_ungrounded_compound",
+                    "confidence_rationale": (
+                        f"'{pert}' matches an ungrounded proprietary/internal compound code with no chemical structure "
+                        "or mechanism provided. Supply own-lab pilot shots or a known target/drug name."
+                    ),
+                    "gene_intervals_80": {},
+                    "gene_halfwidth_80": {},
+                },
+                "warnings": [f"Abstained on ungrounded compound identifier '{pert}'."],
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "suggested_next_steps": [],
+            }
 
         # Anti-leakage: exclude query perturbation & siblings and deduplicate shots
         q_sibs = extract_sibling_keys(pert)
@@ -816,6 +1024,13 @@ class Vivo9BEngine:
                     merged_lp.update(retained_lp)
 
         pred_q, pred_raw, pred_std = aggregate_panel_samples(complete_samples, clean_panel, decimals=1)
+        # Clamp rare uncalibrated sentinel spikes (e.g. -9.9) to physically plausible log1p(CP10k) bounds
+        sentinel_clamped = False
+        for g in clean_panel:
+            if abs(pred_raw[g]) >= 8.0:
+                pred_raw[g] = 0.0
+                pred_q[g] = 0.0
+                sentinel_clamped = True
         ev_any = False
         if use_logprob_ev and common_n == 1 and merged_lp:
             pred_raw, ev_any = dequantize_panel_with_logprobs(pred_raw, merged_lp)
@@ -841,6 +1056,18 @@ class Vivo9BEngine:
         )
 
         warnings = _context_warnings(ctx)
+        if mod_auto_warn:
+            warnings.append(mod_auto_warn)
+        k562_warn = k562_tp53_context_warning(pert, ctx)
+        if k562_warn:
+            warnings.append(k562_warn)
+        if sentinel_clamped:
+            warnings.append("Clamped non-physical sentinel delta (|delta| >= 8.0) to 0.0.")
+        if len(selected_shots_raw) == 0:
+            warnings.append(
+                "Zero-shot panel prediction (n_shots=0) is uncalibrated for your assay scale; "
+                "supply 5-35 own-lab pilot shots (ICBA) for calibrated magnitudes or cross-check direction with predict_degs."
+            )
         if n_shots_dropped > 0:
             warnings.append(
                 f"Excluded {n_shots_dropped} shot(s) due to sibling/query exclusion, duplicates, "
@@ -1108,6 +1335,24 @@ class Vivo9BEngine:
         t0 = time.perf_counter()
         ctx = resolve_context(context)
         eff_modality = _resolve_modality(modality, ctx)
+        eff_modality, mod_auto_warn = infer_modality_for_intervention(pert, eff_modality)
+        q_names = pathway_signature_names(query_signatures, custom_signatures or {})
+        if is_negative_control_intervention(pert):
+            flat_scores = {sig: {"dir": "FLAT", "score": 0.0, "drivers": []} for sig in q_names}
+            return {
+                "mode": "predict_pathway",
+                "model": self.config.served_model,
+                "intervention": pert,
+                "context": self._context_ref(context, ctx),
+                "modality": eff_modality,
+                "is_negative_control": True,
+                "enable_thinking": False,
+                "scores": flat_scores,
+                "reasoning_trace": f"'{pert}' is a vehicle / negative control; all pathways expected FLAT.",
+                "warnings": [f"'{pert}' recognized as a negative control / vehicle."],
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "suggested_next_steps": [],
+            }
         msgs = build_pathway_messages(
             context=ctx,
             intervention=pert,
@@ -1116,11 +1361,10 @@ class Vivo9BEngine:
             custom_signatures=custom_signatures,
             enable_thinking=enable_thinking,
         )
-        q_names = pathway_signature_names(query_signatures, custom_signatures or {})
         eff_temp = (REASONING_TEMPERATURE if enable_thinking else 0.0) if temp_in is None else temp_in
         eff_top_p = REASONING_TOP_P if enable_thinking else None
         eff_presence = REASONING_PRESENCE_PENALTY if enable_thinking else None
-        req_max_tokens = REASONING_MAX_TOKENS if enable_thinking else max(512, 96 * len(q_names))
+        req_max_tokens = REASONING_MAX_TOKENS if enable_thinking else max(1024, 160 * len(q_names))
 
         choices = await self.client.complete(
             messages=msgs,
@@ -1138,6 +1382,41 @@ class Vivo9BEngine:
             )
         parsed = parse_pathway_json(ch.text, q_names, custom_signatures=custom_signatures)
         if parsed is None:
+            cs_hints: list[str] = []
+            if isinstance(custom_signatures, dict):
+                for cname, cspec in custom_signatures.items():
+                    if isinstance(cspec, dict):
+                        mems = []
+                        for v in cspec.values():
+                            if isinstance(v, list):
+                                mems.extend(str(x).upper() for x in v)
+                            elif isinstance(v, dict):
+                                mems.extend(str(x).upper() for x in v.keys())
+                        if mems:
+                            cs_hints.append(f"For '{cname}', drivers MUST ONLY be chosen from {list(dict.fromkeys(mems))[:15]}.")
+            extra_hint = (" " + " ".join(cs_hints)) if cs_hints else ""
+            retry_msgs = [
+                msgs[0],
+                {
+                    "role": "user",
+                    "content": msgs[1]["content"]
+                    + "\nSTRICT FORMAT REMINDER: include AT MOST 3 genes in every `drivers` list so the JSON closes cleanly."
+                    + extra_hint,
+                },
+            ]
+            ch_r = await self.client.complete(
+                messages=retry_msgs,
+                n=1,
+                temperature=eff_temp,
+                top_p=eff_top_p,
+                presence_penalty=eff_presence,
+                max_tokens=max(1024, 160 * len(q_names)),
+                enable_thinking=False,
+            )
+            if ch_r and ch_r[0].finish_reason == "stop":
+                ch = ch_r[0]
+                parsed = parse_pathway_json(ch.text, q_names, custom_signatures=custom_signatures)
+        if parsed is None:
             raise RuntimeError(f"CellType/Vivo-9B returned no valid pathway JSON for {pert!r}.")
 
         return {
@@ -1148,7 +1427,7 @@ class Vivo9BEngine:
             "modality": eff_modality,
             "enable_thinking": enable_thinking,
             "scores": parsed,
-            "reasoning_trace": extract_think(ch.text) if enable_thinking else None,
+            "reasoning_trace": sanitize_reasoning_text(extract_think(ch.text)) if enable_thinking else None,
             "warnings": _context_warnings(ctx),
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             "suggested_next_steps": build_next_steps(
@@ -1169,6 +1448,7 @@ class Vivo9BEngine:
         candidates: list[InverseCandidate],
         context: str | dict[str, Any] | None = "K562",
         level: int = 1,
+        modality: str | None = None,
         pathways_up: list[str] | None = None,
         pathways_down: list[str] | None = None,
         pathways_flat: list[str] | None = None,
@@ -1196,10 +1476,14 @@ class Vivo9BEngine:
 
         t0 = time.perf_counter()
         ctx = resolve_context(context)
+        eff_modality = _resolve_modality(modality, ctx)
+
+        # Validate prompt structure first so invalid args still raise ValueError cleanly
         msgs = build_inverse_messages(
             context=ctx,
             candidates=candidates,
             level=level,
+            modality=eff_modality,
             pathways_up=pathways_up,
             pathways_down=pathways_down,
             pathways_flat=pathways_flat,
@@ -1211,10 +1495,47 @@ class Vivo9BEngine:
             top_k=top_k,
             enable_thinking=enable_thinking,
         )
+
+        preflight_abstain = check_inverse_preflight_abstention(
+            candidates=candidates,
+            level=level,
+            context=ctx,
+            pathways_up=pathways_up,
+            pathways_down=pathways_down,
+            pathways_flat=pathways_flat,
+            genes_up=genes_up,
+            genes_down=genes_down,
+            genes_flat=genes_flat,
+        )
+        if preflight_abstain is not None:
+            return {
+                "mode": "predict_inverse",
+                "model": self.config.served_model,
+                "context": self._context_ref(context, ctx),
+                "modality": eff_modality,
+                "level": level,
+                "enable_thinking": enable_thinking,
+                "abstain": True,
+                "ranked_perturbations": [],
+                "out_of_library_dropped": [],
+                "library_size": len(candidates),
+                "reasoning_trace": preflight_abstain,
+                "warnings": [preflight_abstain],
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "suggested_next_steps": build_next_steps(
+                    "predict_inverse",
+                    intervention=None,
+                    context=self._context_for_next_steps(context, ctx),
+                    modality=eff_modality,
+                    abstain=True,
+                    inverse_level=level,
+                ),
+            }
+
         eff_temp = (REASONING_TEMPERATURE if enable_thinking else 0.0) if temp_in is None else temp_in
         eff_top_p = REASONING_TOP_P if enable_thinking else None
         eff_presence = REASONING_PRESENCE_PENALTY if enable_thinking else None
-        req_max_tokens = REASONING_MAX_TOKENS if enable_thinking else 1024
+        req_max_tokens = REASONING_MAX_TOKENS if enable_thinking else 2560
 
         choices = await self.client.complete(
             messages=msgs,
@@ -1232,27 +1553,82 @@ class Vivo9BEngine:
             )
         parsed = parse_inverse_json(ch.text, candidates, top_k=top_k, level=level)
         if parsed is None:
+            retry_msgs = build_inverse_messages(
+                context=ctx,
+                candidates=candidates,
+                level=level,
+                modality=eff_modality,
+                pathways_up=pathways_up,
+                pathways_down=pathways_down,
+                pathways_flat=pathways_flat,
+                genes_up=genes_up,
+                genes_down=genes_down,
+                genes_flat=genes_flat,
+                custom_signatures=custom_signatures,
+                shots=shots,
+                top_k=top_k,
+                enable_thinking=False,
+            )
+            ch_r = await self.client.complete(
+                messages=retry_msgs,
+                n=1,
+                temperature=eff_temp,
+                max_tokens=1536,
+                enable_thinking=False,
+            )
+            if ch_r and ch_r[0].finish_reason == "stop":
+                ch = ch_r[0]
+                parsed = parse_inverse_json(ch.text, candidates, top_k=top_k, level=level)
+        if parsed is None:
             raise RuntimeError("CellType/Vivo-9B returned no valid inverse-design JSON.")
+
+        thought = sanitize_reasoning_text(extract_think(ch.text)) if enable_thinking else None
+        if not parsed["abstain"] and thought:
+            if re.search(
+                r"\b(?:should abstain|must abstain|no candidate (?:in (?:the |this )?library )?(?:can|is feasible|achieves)|"
+                r"goal is (?:impossible|infeasible|contradictory)|infeasible|not feasible|tp53-null|mutant/inactive tp53|"
+                r"violates the flat|would downregulate|cannot upregulate)\b",
+                thought,
+                re.IGNORECASE,
+            ):
+                parsed["abstain"] = True
+                parsed["ranked_perturbations"] = []
+        if not parsed["abstain"] and parsed["ranked_perturbations"]:
+            kept_inv, dropped_inv = filter_inverse_ranked_candidates(
+                list(parsed["ranked_perturbations"]),
+                modality=eff_modality,
+                pathways_up=pathways_up,
+                pathways_down=pathways_down,
+                genes_up=genes_up,
+                genes_down=genes_down,
+            )
+            if dropped_inv:
+                if kept_inv:
+                    parsed["ranked_perturbations"] = kept_inv
+                else:
+                    parsed["abstain"] = True
+                    parsed["ranked_perturbations"] = []
 
         top_hit = parsed["ranked_perturbations"][0] if (not parsed["abstain"] and parsed["ranked_perturbations"]) else None
         return {
             "mode": "predict_inverse",
             "model": self.config.served_model,
             "context": self._context_ref(context, ctx),
+            "modality": eff_modality,
             "level": level,
             "enable_thinking": enable_thinking,
             "abstain": parsed["abstain"],
             "ranked_perturbations": parsed["ranked_perturbations"],
             "out_of_library_dropped": parsed["out_of_library_dropped"],
             "library_size": parsed["library_size"],
-            "reasoning_trace": extract_think(ch.text) if enable_thinking else None,
+            "reasoning_trace": thought,
             "warnings": _context_warnings(ctx) if level == 1 else [],
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             "suggested_next_steps": build_next_steps(
                 "predict_inverse",
                 intervention=top_hit,
                 context=self._context_for_next_steps(context, ctx),
-                modality=str(ctx.get("default_modality") or "CRISPR knockout"),
+                modality=eff_modality,
                 abstain=bool(parsed["abstain"]),
                 inverse_level=level,
             ),

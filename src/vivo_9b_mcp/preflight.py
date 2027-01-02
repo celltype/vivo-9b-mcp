@@ -15,6 +15,7 @@ from .prompts import (
     canonicalize_symbol,
     extract_sibling_keys,
     is_ensembl_id,
+    is_non_gene_stimulus,
     is_valid_gene_format,
     pathway_pct_header,
     q1,
@@ -420,6 +421,13 @@ def run_preflight_assay(
     pilot_canon: dict[str, str] = {}
     pilot_sib_owner: dict[str, str] = {}
     pilot_n_cells: list[int] = []
+    non_gene_stimuli: list[str] = []
+
+    if isinstance(context, dict) and context.get("is_builtin") is False:
+        warnings.append(
+            f"Context '{context.get('cell_type') or context.get('id')}' is out-of-distribution relative to built-in "
+            "reference contexts; supply >=5 own-lab pilot shots (and control_mean_expr if available) for assay calibration."
+        )
 
     for idx, rec in enumerate(pilot_records):
         if not isinstance(rec, dict):
@@ -433,6 +441,8 @@ def run_preflight_assay(
         raw_t = raw_orig.upper()
         if is_ensembl_id(raw_t):
             ensembl_hits.append(raw_t)
+        if is_non_gene_stimulus(raw_t) and raw_t not in non_gene_stimuli:
+            non_gene_stimuli.append(raw_t)
         if raw_t in COMMON_HGNC_ALIASES and COMMON_HGNC_ALIASES[raw_t] != raw_t:
             alias_hints[raw_t] = COMMON_HGNC_ALIASES[raw_t]
         tc = canonicalize_symbol(raw_t)
@@ -482,7 +492,7 @@ def run_preflight_assay(
             if row_complete and not is_dup_or_sib:
                 complete_unique_pilots += 1
         else:
-            dmap = rec.get("delta") or rec.get("delta_state_b") or rec.get("delta_state_a")
+            dmap = rec.get("delta") or rec.get("deltas") or rec.get("delta_state_b") or rec.get("delta_state_a")
             if isinstance(dmap, dict):
                 pilot_entries.append((f"{raw_t}#{idx}", dmap))
                 d_up = {str(k).strip().upper() for k, v in dmap.items() if v is not None}
@@ -520,6 +530,8 @@ def run_preflight_assay(
         g = raw_g.upper()
         if is_ensembl_id(g):
             ensembl_hits.append(g)
+        if is_non_gene_stimulus(g) and g not in non_gene_stimuli:
+            non_gene_stimuli.append(g)
         if g in COMMON_HGNC_ALIASES and COMMON_HGNC_ALIASES[g] != g:
             alias_hints[g] = COMMON_HGNC_ALIASES[g]
         gc = canonicalize_symbol(g)
@@ -679,6 +691,7 @@ def run_preflight_assay(
             "ensembl_id_hits": list(dict.fromkeys(ensembl_hits))[:10],
             "malformed_panel_symbols": malformed_panel_symbols[:10],
             "alias_hints": alias_hints,
+            "non_gene_stimuli": non_gene_stimuli[:20],
             "leakage_overlaps": leakage_overlaps,
         },
         "built_custom_context": built_ctx,

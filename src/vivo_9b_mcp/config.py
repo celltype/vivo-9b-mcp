@@ -25,19 +25,19 @@ VLLM_SERVE_COMMAND = (
 VIVO_9B_METADATA: dict[str, Any] = {
     "model_id": "vivo-9b",
     "hf_repo": "CellType/Vivo-9B",
-    "display_name": "CellType Vivo-9B (Open Weights · Non-Commercial Research · Non-Agentic)",
+    "display_name": "CellType Vivo-9B (Open Weights · Apache 2.0 · Non-Agentic)",
     "parameters": "9.41B",
     "architecture": "Qwen3_5ForConditionalGeneration (hybrid Gated DeltaNet + Full Attention)",
     "base_model": "Qwen/Qwen3.5-9B",
     "base_model_attribution": "Copyright 2026 Alibaba Cloud (Apache License 2.0)",
     "max_context_tokens": 262144,
-    "trained_context_summary": "262,144 native context (packed 64k SFT / 58k RL context windows)",
+    "trained_context_summary": "262,144 native context window",
     "supports_agentic": False,
     "supports_thinking": True,
     "default_thinking": False,
     "hardware_requirement": "1x 24 GB GPU in BF16 (e.g., RTX 4090 / L4 / A10G)",
-    "license_id": "celltype-vivo-nc-research-1.0",
-    "license_name": "CellType Vivo 9B Non-Commercial Research License v1.0",
+    "license_id": "Apache-2.0",
+    "license_name": "Apache License 2.0",
     "commercial_licensing_contact": "legal@celltype.com",
     "software_wrapper_license": "MIT",
     "commercial_upgrade_url": "https://celltype.com/vivo",
@@ -63,9 +63,10 @@ VIVO_9B_METADATA: dict[str, Any] = {
     "max_panel_chunked": 128,
     "vllm_serve_command": VLLM_SERVE_COMMAND,
     "responsible_use_notice": (
-        "Under the separate CellType/Vivo-9B model weights license (celltype-vivo-nc-research-1.0): "
-        "non-commercial research use only; not for clinical diagnosis, prognosis, or patient care; "
-        "CBRN, high-consequence pathogens, toxins, and gain-of-function enhancement are prohibited."
+        "CellType/Vivo-9B open weights are licensed under Apache License 2.0 (academic and commercial use permitted). "
+        "Outputs are computational predictions requiring independent experimental validation and are not for clinical "
+        "diagnosis, prognosis, or patient care; CBRN, high-consequence pathogens, toxins, and gain-of-function "
+        "enhancement are strictly discouraged and unsupported."
     ),
 }
 

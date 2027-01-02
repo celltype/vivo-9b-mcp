@@ -351,7 +351,7 @@ def create_fastmcp_server(engine: Vivo9BEngine, *, loopback_security: bool = Tru
         name="model_info",
         description=(
             "FREE CPU-only metadata lookup for local CellType/Vivo-9B: architecture (9.41B hybrid Gated "
-            "DeltaNet + Full Attention, non-agentic), NC research license, optimal RRF-8 recipe, built-in "
+            "DeltaNet + Full Attention, non-agentic), Apache 2.0 open-weights license, optimal RRF-8 recipe, built-in "
             "contexts, and optional live vLLM health check."
         ),
         annotations=_READONLY_LOCAL_ANNOTATIONS,
@@ -566,6 +566,7 @@ def create_fastmcp_server(engine: Vivo9BEngine, *, loopback_security: bool = Tru
         candidates: list[InverseCandidate],
         context: StrictStr | dict[str, Any] | None = "K562",
         level: StrictInt = 1,
+        modality: StrictStr | None = None,
         pathways_up: list[StrictStr] | None = None,
         pathways_down: list[StrictStr] | None = None,
         pathways_flat: list[StrictStr] | None = None,
@@ -582,6 +583,7 @@ def create_fastmcp_server(engine: Vivo9BEngine, *, loopback_security: bool = Tru
             candidates=candidates,
             context=context,
             level=level,
+            modality=modality,
             pathways_up=pathways_up,
             pathways_down=pathways_down,
             pathways_flat=pathways_flat,

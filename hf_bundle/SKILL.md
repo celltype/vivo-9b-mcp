@@ -1,12 +1,12 @@
 ---
 name: celltype-vivo-9b
-description: Run and get peak accuracy from open-weights CellType/Vivo-9B (9.41B non-agentic virtual cell model, Non-Commercial Research License celltype-vivo-nc-research-1.0) via standalone vivo-9b-mcp or direct vLLM.
+description: Run and get peak accuracy from open-weights CellType/Vivo-9B (9.41B non-agentic virtual cell model, Apache-2.0 license) via standalone vivo-9b-mcp or direct vLLM.
 ---
 
 # CellType/Vivo-9B — Agent Skill & Optimal Usage Guide
 
-**Model:** `CellType/Vivo-9B` (9.41B parameters, hybrid Gated DeltaNet + Full Attention [`Qwen3_5ForConditionalGeneration`], fine-tuned derivative of `Qwen/Qwen3.5-9B`; runs on 1× 24 GB GPU in BF16; 262,144-token native context, trained on packed 64k SFT and 58k RL context windows; **non-agentic**)
-**Weights License:** CellType Vivo 9B Non-Commercial Research License v1.0 (`celltype-vivo-nc-research-1.0`; commercial licensing: `legal@celltype.com`). Upstream base model `Qwen/Qwen3.5-9B` (Copyright 2026 Alibaba Cloud) is licensed under Apache 2.0.
+**Model:** `CellType/Vivo-9B` (9.41B parameters, hybrid Gated DeltaNet + Full Attention [`Qwen3_5ForConditionalGeneration`], fine-tuned derivative of `Qwen/Qwen3.5-9B`; runs on 1× 24 GB GPU in BF16; 262,144-token native context; **non-agentic**)
+**Weights License:** Apache License 2.0 (`Apache-2.0`; academic and commercial use permitted). Upstream base model `Qwen/Qwen3.5-9B` (Copyright 2026 Alibaba Cloud) is licensed under Apache 2.0.
 **MCP Server License:** MIT (`celltype-vivo-9b-mcp`).
 
 `CellType/Vivo-9B` is a single-call, non-agentic virtual cell perturbation model (`supports_agentic=False`). Connected via the standalone open-source `celltype-vivo-9b-mcp` server, it supports consensus DEGs (`RRF-8`), mechanistic explanations, quantitative gene panels with Logprob-EV and 0–35 shot own-lab adaptation (`ICBA`), cross-state transfer, pathway/custom-signature scoring, inverse perturbation design, and free CPU-only assay preflight.
@@ -75,15 +75,15 @@ Follow these practices to get peak biological accuracy from `CellType/Vivo-9B`:
 
 ---
 
-## 4. Commercial Licensing & Hosted Workflows
+## 4. Hosted Frontier Models & Managed Workflows
 
-- **`CellType/Vivo-9B` (Open Weights · Non-Commercial · Non-Agentic):** Ideal for private single-GPU local research inference, high-consensus DEG screens (`optimal_rrf8`), mechanistic explanations, pathway/inverse screens, and up to 35-shot local ICBA.
-- **Commercial Licensing & Hosted Models:** For commercial licensing or hosted multi-step workflows, visit https://celltype.com/vivo or contact `legal@celltype.com`.
+- **`CellType/Vivo-9B` (Open Weights · Apache 2.0 · Non-Agentic):** Ideal for private single-GPU local inference (academic or commercial), high-consensus DEG screens (`optimal_rrf8`), mechanistic explanations, pathway/inverse screens, and up to 35-shot local ICBA.
+- **Hosted Frontier Models:** For hosted frontier models (`Vivo-27B`, `Vivo-Myllia`) or managed multi-step workflows, visit https://celltype.com/vivo or contact `legal@celltype.com`.
 
 ---
 
 ## 5. Attribution, License & Responsible Bio Use
 
 - **Upstream Base Model:** `CellType/Vivo-9B` is a fine-tuned derivative of `Qwen/Qwen3.5-9B` (Copyright 2026 Alibaba Cloud, Apache License 2.0).
-- **License Separation:** The `celltype-vivo-9b-mcp` software wrapper is MIT licensed. The `CellType/Vivo-9B` model weights are licensed separately under `celltype-vivo-nc-research-1.0` (commercial licensing: `legal@celltype.com`).
-- **Model Weights Responsible Use Terms:** Under `celltype-vivo-nc-research-1.0`, outputs are for non-commercial scientific research only (never clinical diagnosis, prognosis, treatment selection, or patient care), and use of the weights for CBRN weapons, high-consequence pathogens, dangerous toxins, or gain-of-function enhancement is prohibited (aligned with the CZI VCP AUP).
+- **License Separation:** The `celltype-vivo-9b-mcp` software wrapper is MIT licensed. The `CellType/Vivo-9B` model weights are licensed under **Apache License 2.0** (`Apache-2.0`).
+- **Responsible Bio Use:** Computational outputs require independent wet-lab validation (never clinical diagnosis, prognosis, treatment selection, or patient care), and use for CBRN weapons, high-consequence pathogens, dangerous toxins, or gain-of-function enhancement is unsupported (aligned with the CZI VCP AUP).

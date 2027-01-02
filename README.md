@@ -79,15 +79,15 @@ Ready-to-ship companion files for the `CellType/Vivo-9B` Hugging Face repository
 
 ---
 
-## Commercial Licensing & Hosted Workflows
+## Hosted Frontier Models & Managed Workflows
 
-`CellType/Vivo-9B` is open-weights, non-commercial, and **non-agentic** (`supports_agentic=False`). For commercial licensing or hosted multi-step workflows, visit [celltype.com/vivo](https://celltype.com/vivo) or contact `legal@celltype.com`.
+`CellType/Vivo-9B` is open-weights under **Apache 2.0** (academic and commercial use permitted) and **non-agentic** (`supports_agentic=False`). For hosted frontier models (`Vivo-27B`, `Vivo-Myllia`) or managed multi-step workflows, visit [celltype.com/vivo](https://celltype.com/vivo) or contact `legal@celltype.com`.
 
 ---
 
 ## Licensing, Attribution & Responsible Bio Use
 
 - **MCP Software License:** MIT License (see [`LICENSE`](LICENSE)).
-- **Model Weights License:** `CellType/Vivo-9B` weights are licensed separately under the **CellType Vivo 9B Non-Commercial Research License v1.0** (`celltype-vivo-nc-research-1.0`). Commercial deployment requires a separate license (`legal@celltype.com`).
+- **Model Weights License:** `CellType/Vivo-9B` weights are licensed under **Apache License 2.0** (`Apache-2.0`), permitting academic and commercial use.
 - **Upstream Base Model Attribution:** `CellType/Vivo-9B` is a fine-tuned derivative of `Qwen/Qwen3.5-9B` (Copyright 2026 Alibaba Cloud, Apache License 2.0). See [`NOTICE`](NOTICE).
-- **Research Use Only:** Under the separate model weights license, outputs are not for clinical diagnosis, prognosis, treatment selection, or patient care, and CBRN weapons, high-consequence pathogens, dangerous toxins, and gain-of-function enhancement are prohibited.
+- **Responsible Bio Use:** Computational predictions require independent wet-lab validation and are not for clinical diagnosis, prognosis, treatment selection, or patient care; CBRN weapons, high-consequence pathogens, dangerous toxins, and gain-of-function enhancement are unsupported.

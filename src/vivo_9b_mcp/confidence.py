@@ -26,13 +26,20 @@ from typing import Any
 
 import numpy as np
 
-from .prompts import _strip_single_pert_decorations, canonicalize_symbol, is_ensembl_id, is_housekeeping_gene
+from .prompts import (
+    _strip_single_pert_decorations,
+    canonicalize_symbol,
+    is_ensembl_id,
+    is_housekeeping_gene,
+    is_non_gene_drug_or_compound,
+)
 
 _SYNTHETIC_GENE_RE = re.compile(
-    r"^(?:FAKE|TEST|DUMMY|MOCK|INVALID|UNKNOWN|NOTAGENE|PLACEHOLDER|FOOBAR|"
+    r"^(?:FAKE|TEST|DUMMY|MOCK|INVALID|UNKNOWN|NOTAGENE|NOTAREAL|PLACEHOLDER|FOOBAR|"
     r"SYNTH|RANDOMGENE|NONEXISTENT|BOGUS|GARBAGE|MADEUP)[A-Z0-9_-]*$",
     re.IGNORECASE,
 )
+_OLFACTORY_RE = re.compile(r"^OR\d+[A-Z]\d+$", re.IGNORECASE)
 _JSON_NUM_PAIR_RE = re.compile(r'"([A-Za-z0-9_.\-]+)"\s*:\s*(-?\d+(?:\.\d+)?)')
 _VALID_SYMBOL_SYNTAX_RE = re.compile(
     r"^(?:(?:LINC|LOC|MIR|SNOR[AD]|RNU)\d{1,8}[A-Z0-9-]*|C\d{1,2}ORF\d{1,4}|[A-Z][A-Z0-9-]{1,14})$"
@@ -241,7 +248,7 @@ def resolve_calibrator(path: Path | None = None) -> tuple[dict[str, Any], bool, 
                     data = normalized
             if data is not None and _calibrator_matches_vivo_9b(data):
                 out = dict(data)
-                out["calibrator_source"] = "user_supplied_vivo_9b_file"
+                out["calibrator_source"] = "calibrated_vivo_9b"
                 return out, True, None
             return (
                 dict(_HEURISTIC_FALLBACK_CALIBRATOR),
@@ -599,6 +606,9 @@ def lookup_biological_support(
     elif ensembl_flag:
         symbol_accepted = False
         support_source = "rejected_ensembl_id"
+    elif is_non_gene_drug_or_compound(raw_up) or is_non_gene_drug_or_compound(base_up):
+        symbol_accepted = not is_genetic
+        support_source = "non_genetic_perturbation" if not is_genetic else "non_gene_stimulus_with_genetic_modality"
     elif not is_genetic:
         symbol_accepted = bool(raw_up)
         support_source = "non_genetic_perturbation"
@@ -615,6 +625,11 @@ def lookup_biological_support(
         symbol_accepted = False
         support_source = "rejected_invalid_symbol_syntax"
 
+    eff_target_bin = target_bin or "unknown"
+    if eff_target_bin == "unknown" and is_genetic and _OLFACTORY_RE.fullmatch(base_up) and not ctx_known:
+        if isinstance(ctx, dict) and ctx.get("is_builtin"):
+            eff_target_bin = "absent_or_unexpressed"
+
     return {
         "gene": raw_up,
         "canonical_symbol": g_canon,
@@ -622,7 +637,7 @@ def lookup_biological_support(
         "in_context_baseline": bool(ctx_known),
         "symbol_accepted": bool(symbol_accepted),
         "symbol_check_source": support_source,
-        "target_baseline_bin": target_bin or "unknown",
+        "target_baseline_bin": eff_target_bin,
     }
 
 
@@ -826,9 +841,11 @@ def assess_panel_confidence(
     if not math.isfinite(assay_scale):
         return _fail_closed_invalid("Assay scale overflowed to non-finite value; failing closed.")
 
+    is_cs = (mode in ("cross_state", "icba_cross_state", "icba_state_shift")) or has_state_a
+    if is_cs and n_shots == 0:
+        scale_status = "uncalibrated_zero_bridge_transfer"
     calibration_status = scale_status if is_valid_cal else "uncalibrated_default_fallback"
 
-    is_cs = (mode in ("cross_state", "icba_cross_state", "icba_state_shift")) or has_state_a
     if is_cs:
         regime = "cross_state"
     elif n_shots >= 5:
@@ -837,6 +854,7 @@ def assess_panel_confidence(
         regime = "zero_shot_singles"
 
     q80 = float(cal["conformal"]["q80_by_regime"][regime])
+    min_hw = 0.22 if (regime == "zero_shot_singles" and n_shots < 5 and not has_state_a) else 0.0
     gene_intervals_80: dict[str, list[float]] = {}
     gene_halfwidth_80: dict[str, float] = {}
     for i, g in enumerate(panel):
@@ -852,7 +870,7 @@ def assess_panel_confidence(
             float(sc["abs_pred"]) * abs(yh_g),
             t_h,
         )
-        raw_hw = q80 * sig_g
+        raw_hw = max(min_hw, q80 * sig_g)
         if not (math.isfinite(sig_g) and math.isfinite(raw_hw) and math.isfinite(yh_g - raw_hw) and math.isfinite(yh_g + raw_hw)):
             return _fail_closed_invalid("Conformal interval width overflowed to non-finite value; failing closed.")
         hw = round(raw_hw, 3)
@@ -865,6 +883,8 @@ def assess_panel_confidence(
     else:
         shots_term = min(1.0, math.log1p(max(0, int(n_shots))) / math.log1p(35.0))
         sa_term = math.tanh(state_a_rms / 0.25) if has_state_a else 0.0
+        if is_cs and n_shots == 0:
+            sa_term *= 0.30
         pdir_term = float(mean_p_dir) if mean_p_dir is not None else 0.55
 
         if has_rollouts:
@@ -894,8 +914,11 @@ def assess_panel_confidence(
             return _fail_closed_invalid("Non-finite confidence score detected; failing closed.")
         th = cal["tier_thresholds"]
         conf_score = _clamp_finite(raw_s, 0.0, 1.0, default=0.0)
-        cap_at_medium = (not has_rollouts) and (not has_state_a) and (n_shots < 5)
-        if conf_score >= float(th["high"]) and not cap_at_medium:
+        cap_at_medium = (not has_rollouts and not has_state_a and n_shots < 5) or (is_cs and n_shots == 0)
+        if bio["target_baseline_bin"] == "absent_or_unexpressed":
+            conf_score = min(conf_score, float(th["medium"]) - 0.05)
+            epistemic_confidence = "low"
+        elif conf_score >= float(th["high"]) and not cap_at_medium:
             epistemic_confidence = "high"
         elif conf_score >= float(th["medium"]):
             epistemic_confidence = "medium"
@@ -927,8 +950,14 @@ def assess_panel_confidence(
             )
         if has_state_a:
             reasons.append(f"Anchored on measured State A profile (RMS={state_a_rms:.2f}).")
+        if is_cs and n_shots == 0:
+            reasons.append("Zero paired bridges supplied; cross-state transfer is uncalibrated and capped below high confidence.")
         if n_shots > 0:
             reasons.append(f"Calibrated in-context with {n_shots} pilot perturbations from the target assay.")
+        if isinstance(ctx, dict) and ctx.get("is_builtin") is False:
+            reasons.append(
+                f"Target context '{ctx.get('cell_type') or ctx.get('id')}' is outside built-in reference contexts; treat zero-shot magnitudes cautiously."
+            )
         if bio["target_baseline_bin"] == "absent_or_unexpressed":
             reasons.append("Target appears unexpressed in baseline context; knockout effect may be minimal.")
         if not is_valid_cal:
@@ -939,7 +968,7 @@ def assess_panel_confidence(
         "epistemic_confidence": epistemic_confidence,
         "confidence_score": round(conf_score, 4),
         "pi80_available": True,
-        "pi80_calibrated": bool(is_valid_cal and scale_status != "uncalibrated_no_assay_scale"),
+        "pi80_calibrated": bool(is_valid_cal and scale_status not in ("uncalibrated_no_assay_scale", "uncalibrated_zero_bridge_transfer")),
         "calibration_status": calibration_status,
         "calibrator_source": cal.get("calibrator_source", "uncalibrated_heuristic_fallback"),
         "calibrator_warning": cal_warning,
@@ -1060,7 +1089,8 @@ def assess_deg_health(
             score = 0.0
         else:
             score = _clamp_finite(raw_deg_score, 0.0, 1.0, default=0.0)
-            if missing_up or missing_dn:
+            if missing_up or missing_dn or collision_frac > 0.35:
+                score = min(score, 0.34)
                 tier = "low"
             elif min_dir_samples < 2 and score >= 0.62:
                 tier = "medium"

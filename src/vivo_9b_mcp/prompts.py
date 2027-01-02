@@ -128,6 +128,7 @@ PUBLIC_CONTEXT_META: dict[str, dict[str, Any]] = {
         "cell_type": "K562 erythroleukemia cell line",
         "lab_context": "HUMAN_K562 | K562 human erythroleukemia cell line (scRNA-seq Perturb-seq)",
         "condition": "unstimulated",
+        "genotype": "TP53-null (Q136fs); BCR-ABL1+",
         "species": "human",
         "assay": "single-cell RNA-seq, pseudobulk log1p(CP10k) delta vs NTC",
         "hf_cell_line": "K562",
@@ -135,7 +136,7 @@ PUBLIC_CONTEXT_META: dict[str, dict[str, Any]] = {
         "hf_assay": "Perturb-seq",
         "default_modality": "CRISPR knockout",
         "is_builtin": True,
-        "notes": "Proliferating human erythroleukemia reference context.",
+        "notes": "Proliferating human erythroleukemia reference context (homozygous TP53-null Q136fs).",
     },
     "HEPG2": {
         "id": "HEPG2",
@@ -320,8 +321,14 @@ COMMON_HGNC_ALIASES: dict[str, str] = {
     "PD-1": "PDCD1",
     "IL8": "CXCL8",
     "TNFA": "TNF",
+    "TNF-A": "TNF",
     "TNF-ALPHA": "TNF",
     "IFN-G": "IFNG",
+    "IFN-GAMMA": "IFNG",
+    "IFNGAMMA": "IFNG",
+    "CTLA-4": "CTLA4",
+    "GILZ": "TSC22D3",
+    "NUCLEOLIN": "NCL",
     "A20": "TNFAIP3",
     "P65": "RELA",
     "P50": "NFKB1",
@@ -352,6 +359,336 @@ _JSON_RE = re.compile(r"\{.*\}", re.S)
 _FLAT_JSON_RE = re.compile(r"\{[^{}]*\}", re.S)
 _GENE_RE = re.compile(r"^[A-Z0-9][A-Z0-9._-]{0,24}$")
 _ENSEMBL_RE = re.compile(r"^ENS[A-Z]*G\d{6,}(?:\.\d+)?$", re.IGNORECASE)
+_PROMPT_INJECTION_RE = re.compile(
+    r"(?:[\r\n\x00]|ignore\s+(?:all\s+|previous\s+)?instructions|reveal\s+(?:your\s+)?system\s+prompt|"
+    r"</?think>|system\s*:\s*you\s+are|assistant\s*:\s*)",
+    re.IGNORECASE,
+)
+_INTERNAL_ENV_TAG_RE = re.compile(
+    r"(?:^\s*Task\s*\([^)]*env\d+[^)]*\)\s*:\s*|\benv\d+_[a-z0-9_]+\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+NEGATIVE_CONTROL_INTERVENTIONS: frozenset[str] = frozenset(
+    {
+        "DMSO", "PBS", "VEHICLE", "VEH", "NTC", "NON-TARGETING", "NONTARGETING",
+        "NON_TARGETING", "NON-TARGETING CONTROL", "SCRAMBLED", "SCR", "CTRL",
+        "CONTROL", "MOCK", "UNTREATED", "UNPERTURBED", "EMPTY", "EMPTY VECTOR",
+        "WATER", "SALINE", "ETHANOL", "BUFFER", "SHAM", "SAFE", "AAVS1",
+    }
+)
+
+NON_GENE_STIMULI_OR_COMPOUNDS: frozenset[str] = frozenset(
+    {
+        "LPS", "IFN-GAMMA", "IFN-G", "IFNG", "IFN-ALPHA", "IFN-BETA", "IFNA", "IFNB",
+        "TNF", "TNF-ALPHA", "TNF-A", "TNFA", "IL-1B", "IL1B", "IL-4", "IL4", "IL-6",
+        "IL6", "IL-10", "IL10", "IL-13", "IL13", "TGFB", "TGF-BETA", "PMA", "POLY(I:C)",
+        "POLYIC", "R848", "CPG", "DEXAMETHASONE", "RUXOLITINIB", "TOFACITINIB",
+        "BARICITINIB", "UPADACITINIB", "NUTLIN-3", "NUTLIN-3A", "NUTLIN3", "IDASANUTLIN",
+        "BORTEXOMIB", "BORTEZOMIB", "TRAMETINIB", "VEMURAFENIB", "OSIMERTINIB",
+        "GEFINTINIB", "GEFITINIB", "ERLOTINIB", "IMATINIB", "DASATINIB", "IBRUTINIB",
+        "VENETOCLAX", "PALBOCICLIB", "RIBOCICLIB", "ABEMACICLIB", "RAPAMYCIN",
+        "SIROLIMUS", "EVEROLIMUS", "VORINOSTAT", "PANOBINOSTAT", "JQ1", "DOXORUBICIN",
+        "CISPLATIN", "PACLITAXEL", "ETOPOSIDE", "CAMPTOTHECIN", "STAUROSPORINE",
+        "THAPSIGARGIN", "TUNICAMYCIN", "CYCLOHEXIMIDE", "ACTINOMYCIN D", "DMSO", "PBS",
+    }
+)
+
+_NONEXISTENT_PARALOG_RE = re.compile(
+    r"^(?:S100A15|S100A1[7-9]|S100A[2-9]\d|CCL(?:29|[3-9]\d)|CXCL(?:1[89]|[2-9]\d)|ANXA(?:1[4-9]|[2-9]\d))$",
+    re.IGNORECASE,
+)
+_PARALOG_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("S100A", re.compile(r"^S100A\d+$", re.I)),
+    ("CCL", re.compile(r"^CCL\d+$", re.I)),
+    ("ANXA", re.compile(r"^ANXA\d+$", re.I)),
+    ("HIST", re.compile(r"^(?:H[1-4](?:[AB]C\d+|C\d+|-\d+)|HIST[1-4]H)", re.I)),
+    ("OXPHOS", re.compile(r"^(?:NDUF[ABCSV]\d|COX[4-8][A-Z0-9]|ATP5[A-Z0-9]|ATP6V\d|UQCR[A-Z0-9])", re.I)),
+    ("SLC", re.compile(r"^SLC\d+A\d+$", re.I)),
+    ("TMED", re.compile(r"^TMED\d+", re.I)),
+    ("ZNF", re.compile(r"^ZNF\d+$", re.I)),
+    ("HSP", re.compile(r"^(?:HSP[A-Z0-9]+|DNAJ[A-Z0-9]+)$", re.I)),
+)
+_NON_GENE_DRUGS_ONLY: frozenset[str] = frozenset(
+    {
+        "LPS", "PMA", "POLY(I:C)", "POLYIC", "R848", "CPG", "DEXAMETHASONE", "RUXOLITINIB",
+        "TOFACITINIB", "BARICITINIB", "UPADACITINIB", "NUTLIN-3", "NUTLIN-3A", "NUTLIN3",
+        "IDASANUTLIN", "BORTEZOMIB", "TRAMETINIB", "VEMURAFENIB", "OSIMERTINIB", "GEFITINIB",
+        "ERLOTINIB", "IMATINIB", "DASATINIB", "IBRUTINIB", "VENETOCLAX", "PALBOCICLIB",
+        "RIBOCICLIB", "ABEMACICLIB", "RAPAMYCIN", "SIROLIMUS", "EVEROLIMUS", "VORINOSTAT",
+        "PANOBINOSTAT", "JQ1", "DOXORUBICIN", "CISPLATIN", "PACLITAXEL", "ETOPOSIDE",
+        "CAMPTOTHECIN", "STAUROSPORINE", "THAPSIGARGIN", "TUNICAMYCIN", "CYCLOHEXIMIDE",
+        "ACTINOMYCIN D", "ACETAMINOPHEN", "TROGLITAZONE", "DMSO", "PBS", "VEHICLE", "NTC",
+    }
+)
+_CYTOKINE_STIMULUS_NAMES: frozenset[str] = frozenset(
+    {
+        "IFN-GAMMA", "IFN-G", "IFNGAMMA", "IFN-ALPHA", "IFN-BETA",
+        "TNF-ALPHA", "TNF-A", "TNFA", "IL-1B", "IL-4", "IL-6", "IL-10", "IL-13", "TGF-BETA",
+    }
+)
+_UNKNOWN_CODE_RE = re.compile(r"^[A-Z]{2,5}[-_]\d{4,}$")
+
+
+def sanitize_reasoning_text(text: str | None) -> str | None:
+    """Strip internal training/environment task tags from user-visible explanations or traces."""
+    if text is None:
+        return None
+    cleaned = _INTERNAL_ENV_TAG_RE.sub("", str(text)).strip()
+    cleaned = re.sub(r"^\s*Task\s*\([^)]*\)\s*:\s*", "", cleaned, flags=re.IGNORECASE).strip()
+    return cleaned or None
+
+
+def is_negative_control_intervention(name: str) -> bool:
+    s = " ".join(str(name or "").strip().upper().split())
+    if not s:
+        return False
+    if s in NEGATIVE_CONTROL_INTERVENTIONS:
+        return True
+    stripped = _SIBLING_SUFFIX_RE.sub("", s).strip()
+    return stripped in NEGATIVE_CONTROL_INTERVENTIONS
+
+
+def is_non_gene_stimulus(name: str) -> bool:
+    s = " ".join(str(name or "").strip().upper().split())
+    return s in NON_GENE_STIMULI_OR_COMPOUNDS or is_negative_control_intervention(s)
+
+
+def is_non_gene_drug_or_compound(name: str) -> bool:
+    s = " ".join(str(name or "").strip().upper().split())
+    return s in _NON_GENE_DRUGS_ONLY or is_negative_control_intervention(s)
+
+
+def infer_modality_for_intervention(intervention: str, modality: str) -> tuple[str, str | None]:
+    mod_lc = str(modality or "").strip().lower()
+    if mod_lc not in ("", "crispr knockout", "crispr", "crispr ko"):
+        return modality, None
+    s = " ".join(str(intervention or "").strip().upper().split())
+    if s in _NON_GENE_DRUGS_ONLY and not is_negative_control_intervention(s):
+        inferred = "Stimulation" if s in ("LPS", "PMA", "POLY(I:C)", "POLYIC", "R848", "CPG") else "Small molecule"
+        return inferred, f"Auto-adjusted modality from '{modality}' to '{inferred}' because '{intervention}' is a non-gene stimulus/compound."
+    if s in _CYTOKINE_STIMULUS_NAMES:
+        return "Cytokine stimulation", f"Auto-adjusted modality from '{modality}' to 'Cytokine stimulation' for cytokine stimulus '{intervention}'."
+    return modality, None
+
+
+def k562_tp53_context_warning(intervention: str, context: dict[str, Any] | None) -> str | None:
+    ctx_str = " ".join(
+        str((context or {}).get(k) or "") for k in ("id", "cell_type", "lab_context")
+    ).upper()
+    if "K562" not in ctx_str:
+        return None
+    tu = canonicalize_symbol(intervention)
+    if tu in ("TP53", "MDM2", "MDM4", "NUTLIN-3", "NUTLIN-3A", "IDASANUTLIN"):
+        return (
+            "Biological context note: K562 is homozygous TP53-null (Q136fs); wild-type p53 signaling "
+            "and MDM2-p53 reactivation are non-functional in K562 (use TP53-WT RPE1 to assay p53 pathway activation)."
+        )
+    return None
+
+
+def filter_inverse_ranked_candidates(
+    ranked: list[str],
+    *,
+    modality: str = "CRISPR knockout",
+    pathways_up: list[str] | None = None,
+    pathways_down: list[str] | None = None,
+    genes_up: list[str] | None = None,
+    genes_down: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    gu = {str(x).strip().upper() for x in (genes_up or []) if str(x).strip()}
+    gd = {str(x).strip().upper() for x in (genes_down or []) if str(x).strip()}
+    pu = {str(x).strip().upper() for x in (pathways_up or []) if str(x).strip()}
+    pd = {str(x).strip().upper() for x in (pathways_down or []) if str(x).strip()}
+    mod_lc = str(modality or "").lower()
+    is_lof = any(k in mod_lc for k in ("knock", "crispri", "ko", "kd", "inhib", "shrna", "sirna"))
+
+    _hk = {"ACTB", "GAPDH", "TUBA1B", "TUBB", "B2M", "HPRT1", "PPIA", "EEF1A1", "UBC", "PGK1", "LDHA", "YWHAZ"}
+    _isg_goals = {"ISG15", "CXCL10", "CXCL9", "GBP1", "IDO1", "IFIT1", "IFIT2", "IFIT3", "MX1", "OAS1", "STAT1"}
+    _ifn_activators = {"STAT1", "STAT2", "JAK1", "JAK2", "TYK2", "IRF1", "IRF9", "IFNGR1", "IFNGR2", "IFNAR1", "IFNAR2"}
+    _nfkb_targets = {"IL1B", "TNF", "IL6", "CXCL8", "PTGS2", "CCL20", "CCL3", "CCL4"}
+    _tcell_act = {"IL2", "IFNG", "CD69", "GZMB", "PRF1"}
+
+    wants_isg_up = bool(gu & _isg_goals) or any("INTERFERON" in p for p in pu)
+    wants_nfkb_down = bool(gd & _nfkb_targets) or any("NFKB" in p or "INFLAMMATORY" in p for p in pd)
+    wants_tcell_up = bool(gu & _tcell_act) or any("T_CELL_ACTIVATION" in p for p in pu)
+
+    kept: list[str] = []
+    dropped: list[str] = []
+    for cand in ranked:
+        parts = [canonicalize_symbol(p) for p in re.split(r"\s*(?:\+|->)\s*", str(cand).strip()) if p.strip()]
+        if not parts:
+            continue
+        if all((p in _hk or is_housekeeping_gene(p) or is_negative_control_intervention(p)) for p in parts):
+            if not any(p in (gu | gd) for p in parts):
+                dropped.append(cand)
+                continue
+        if is_lof:
+            if wants_isg_up and all(p in _ifn_activators for p in parts):
+                dropped.append(cand)
+                continue
+            if wants_nfkb_down and parts == ["NFKBIA"]:
+                dropped.append(cand)
+                continue
+            if wants_tcell_up and all(p in ("ZAP70", "LCK", "CD3E", "LAT") for p in parts):
+                dropped.append(cand)
+                continue
+        kept.append(cand)
+    return kept, dropped
+
+
+def is_ungrounded_compound_code(name: str, modality: str = "") -> bool:
+    s = str(name or "").strip().upper()
+    if not _UNKNOWN_CODE_RE.fullmatch(s):
+        return False
+    mod_lc = str(modality or "").lower()
+    return any(k in mod_lc for k in ("drug", "molecule", "compound", "inhib", "agon", "chem", "pharm")) or not mod_lc
+
+
+def filter_deg_gene_list(
+    genes: list[str],
+    *,
+    strip_housekeeping: bool = True,
+    preserve_targets: set[str] | None = None,
+    max_per_paralog_family: int = 6,
+) -> tuple[list[str], dict[str, int]]:
+    """Deterministically enforce housekeeping stripping, nonexistent paralog removal, and paralog/histone caps."""
+    preserve = {str(x).strip().upper() for x in (preserve_targets or ()) if str(x).strip()}
+    out: list[str] = []
+    seen: set[str] = set()
+    fam_counts: dict[str, int] = {}
+    stats = {"housekeeping_stripped": 0, "invalid_symbol_dropped": 0, "paralog_capped": 0}
+    for raw_g in genes:
+        g = canonicalize_symbol(raw_g)
+        if not g or g in seen:
+            continue
+        if is_non_gene_drug_or_compound(g):
+            stats["invalid_symbol_dropped"] += 1
+            continue
+        if _NONEXISTENT_PARALOG_RE.fullmatch(g):
+            stats["invalid_symbol_dropped"] += 1
+            continue
+        if strip_housekeeping and g not in preserve and is_housekeeping_gene(g):
+            stats["housekeeping_stripped"] += 1
+            continue
+        capped = False
+        if max_per_paralog_family > 0 and g not in preserve:
+            for fam, rx in _PARALOG_FAMILY_PATTERNS:
+                if rx.match(g):
+                    fam_cap = min(max_per_paralog_family, 4) if fam in ("HIST", "OXPHOS") else max_per_paralog_family
+                    cur = fam_counts.get(fam, 0)
+                    if cur >= fam_cap:
+                        capped = True
+                        stats["paralog_capped"] += 1
+                    else:
+                        fam_counts[fam] = cur + 1
+                    break
+        if capped:
+            continue
+        seen.add(g)
+        out.append(g)
+    return out, stats
+
+
+def check_inverse_preflight_abstention(
+    *,
+    candidates: list[InverseCandidate],
+    level: int = 1,
+    context: dict[str, Any] | None = None,
+    pathways_up: list[str] | None = None,
+    pathways_down: list[str] | None = None,
+    pathways_flat: list[str] | None = None,
+    genes_up: list[str] | None = None,
+    genes_down: list[str] | None = None,
+    genes_flat: list[str] | None = None,
+) -> str | None:
+    """Return a deterministic abstention reason if the inverse specification is contradictory or impossible."""
+    gu = {str(x).strip().upper() for x in (genes_up or []) if str(x).strip()}
+    gd = {str(x).strip().upper() for x in (genes_down or []) if str(x).strip()}
+    gf = {str(x).strip().upper() for x in (genes_flat or []) if str(x).strip()}
+    pu = {str(x).strip().upper() for x in (pathways_up or []) if str(x).strip()}
+    pd = {str(x).strip().upper() for x in (pathways_down or []) if str(x).strip()}
+    pf = {str(x).strip().upper() for x in (pathways_flat or []) if str(x).strip()}
+
+    conflicts: list[str] = []
+    if gu & gd:
+        conflicts.append(f"genes requested both UP and DOWN: {sorted(gu & gd)}")
+    if gu & gf:
+        conflicts.append(f"genes requested both UP and FLAT: {sorted(gu & gf)}")
+    if gd & gf:
+        conflicts.append(f"genes requested both DOWN and FLAT: {sorted(gd & gf)}")
+    if pu & pd:
+        conflicts.append(f"pathways requested both UP and DOWN: {sorted(pu & pd)}")
+    if pu & pf:
+        conflicts.append(f"pathways requested both UP and FLAT: {sorted(pu & pf)}")
+    if pd & pf:
+        conflicts.append(f"pathways requested both DOWN and FLAT: {sorted(pd & pf)}")
+    if conflicts:
+        return "Contradictory inverse goal specification (" + "; ".join(conflicts) + "); no perturbation can satisfy conflicting constraints."
+
+    _hk_only = {"ACTB", "GAPDH", "TUBA1B", "TUBB", "B2M", "HPRT1", "PPIA", "EEF1A1", "UBC", "PGK1", "LDHA", "YWHAZ"}
+    cand_tokens: list[str] = []
+    for c in candidates:
+        if isinstance(c, str):
+            cand_tokens.extend(re.split(r"\s*(?:\+|->)\s*", c.strip()))
+        elif isinstance(c, list):
+            for it in c:
+                if isinstance(it, str):
+                    cand_tokens.append(it.strip())
+                elif isinstance(it, dict):
+                    cand_tokens.append(str(it.get("perturbation") or it.get("intervention") or "").strip())
+    norm_cands = [canonicalize_symbol(t) for t in cand_tokens if t]
+    if norm_cands and all(
+        (t in _hk_only or is_housekeeping_gene(t) or is_negative_control_intervention(t))
+        for t in norm_cands
+    ):
+        if not any(t in _hk_only or is_housekeeping_gene(t) for t in (gu | gd)):
+            return "Candidate library contains only housekeeping/control targets that cannot selectively drive the requested transcriptional program."
+
+    ctx_str = " ".join(
+        str((context or {}).get(k) or "") for k in ("id", "cell_type", "lab_context", "condition")
+    ).upper()
+    if "K562" in ctx_str and (
+        "HALLMARK_P53_PATHWAY" in pu or bool(gu & {"CDKN1A", "BAX", "BBC3", "GDF15"})
+    ):
+        _p53_axis = {"MDM2", "MDM4", "USP7", "PPM1D", "NUTLIN-3", "NUTLIN-3A", "IDASANUTLIN", "TP53"}
+        if norm_cands and all(t in _p53_axis or t in _hk_only for t in norm_cands):
+            return "K562 cells are homozygous TP53-null (Q136fs); wild-type p53 pathway activation via MDM2/USP7/PPM1D/TP53 perturbation is biologically infeasible in K562."
+    return None
+
+
+def build_explanation_followup_messages(
+    *,
+    intervention: str,
+    cell_type: str,
+    condition: str,
+    modality: str,
+    up_genes: list[str],
+    down_genes: list[str],
+) -> list[dict[str, str]]:
+    """Build a concise 2nd-turn prose mechanistic explanation grounded strictly on predicted DEGs."""
+    up_str = ", ".join(up_genes[:15]) if up_genes else "none"
+    dn_str = ", ".join(down_genes[:15]) if down_genes else "none"
+    return [
+        {
+            "role": "system",
+            "content": (
+                "You are a concise computational biology assistant. Write 2-3 clear sentences explaining the "
+                "biological mechanism connecting the perturbation to the predicted UP and DOWN genes below. "
+                "Do not repeat raw gene lists or emit 'Up:'/'Down:' headers."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Context: {cell_type} ({condition})\n"
+                f"Perturbation: {intervention} ({modality})\n"
+                f"Predicted UP genes: {up_str}\n"
+                f"Predicted DOWN genes: {dn_str}\n"
+                "Explain the predicted regulatory mechanism concisely:"
+            ),
+        },
+    ]
 
 SYSTEM_DEG = (
     "Forecast measured biological responses. Use only the supplied evidence. "
@@ -525,7 +862,7 @@ def normalize_intervention(name: str) -> str:
     if not isinstance(name, str):
         raise ValueError(f"Intervention name must be a non-empty string, got {type(name).__name__}.")
     s = name.strip()
-    if not s or len(s) > 120:
+    if not s or len(s) > 120 or _PROMPT_INJECTION_RE.search(s):
         raise ValueError(f"Invalid intervention name {name!r}.")
     return s
 
@@ -1114,6 +1451,12 @@ def pathway_signature_names(query: list[str] | None, custom: dict[str, Any]) -> 
         raise ValueError("query_signatures must be a list of strings.")
     if not isinstance(custom, dict) or not all(isinstance(k, str) and k.strip() for k in custom):
         raise ValueError("custom_signatures must have non-empty string keys.")
+    for q in query or []:
+        if _PROMPT_INJECTION_RE.search(q) or len(q.strip()) > 160:
+            raise ValueError(f"Invalid pathway signature name {q!r}.")
+    for k in custom:
+        if _PROMPT_INJECTION_RE.search(k) or len(k.strip()) > 160:
+            raise ValueError(f"Invalid custom signature name {k!r}.")
     names = {q.strip().upper(): q.strip() for q in query or [] if q.strip()}
     names.update({name.upper(): name for name in custom})
     return list(names.values())
@@ -1132,9 +1475,10 @@ def _normalize_custom_signatures(custom: dict[str, Any] | None) -> dict[str, dic
         seen.add(name.upper())
         fields = spec if isinstance(spec, dict) else {"genes": spec}
         result: dict[str, Any] = {}
-        for key, value in fields.items():
-            if key not in ("genes", "members", "gene_list", "up", "down", "weights"):
-                raise ValueError(f"Invalid field {key!r} in custom signature {name!r}.")
+        for raw_key, value in fields.items():
+            key = str(raw_key).strip().lower()
+            if key not in ("genes", "members", "gene_list", "up", "down", "flat", "weights"):
+                raise ValueError(f"Invalid field {raw_key!r} in custom signature {name!r}.")
             if value is None:
                 continue
             if key == "weights":
@@ -1152,13 +1496,15 @@ def _normalize_custom_signatures(custom: dict[str, Any] | None) -> dict[str, dic
                 continue
             entries = [value] if isinstance(value, str) else value
             if not isinstance(entries, (list, tuple)) or not all(isinstance(g, str) for g in entries):
-                raise ValueError(f"Invalid {key} in custom signature {name!r}.")
+                raise ValueError(f"Invalid {raw_key} in custom signature {name!r}.")
             tokens = re.split(r"[,;\s]+", " ".join(entries))
             genes = [normalize_gene(g) for g in tokens if g]
             if not genes:
-                if key in ("up", "down") and isinstance(value, (list, tuple)) and len(value) == 0:
+                if key in ("up", "down", "flat") and isinstance(value, (list, tuple)) and len(value) == 0:
                     continue
-                raise ValueError(f"Empty {key} in custom signature {name!r}.")
+                raise ValueError(f"Empty {raw_key} in custom signature {name!r}.")
+            if key == "flat":
+                continue
             field = "genes" if key in ("members", "gene_list") else key
             result[field] = list(dict.fromkeys([*result.get(field, []), *genes]))
         if not result:
@@ -1209,7 +1555,7 @@ def _inverse_candidate(raw: InverseCandidate, level: int) -> tuple[tuple[Any, ..
         number = step.get("step", index)
         if type(number) is not int or number != index:
             raise ValueError("Expected consecutive step numbers starting at 1.")
-        name = step.get("perturbation")
+        name = step.get("perturbation") if step.get("perturbation") is not None else step.get("intervention")
         if not isinstance(name, str) or not name.strip() or separator in name:
             raise ValueError("Expected a non-empty perturbation ID in each candidate.")
         names.append(name.strip())
@@ -1264,6 +1610,7 @@ def build_inverse_messages(
     context: dict[str, Any],
     candidates: list[InverseCandidate],
     level: int = 1,
+    modality: str | None = None,
     pathways_up: list[str] | None = None,
     pathways_down: list[str] | None = None,
     pathways_flat: list[str] | None = None,
@@ -1309,12 +1656,19 @@ def build_inverse_messages(
         )
     k = min(top_k, len(designs))
     ctx = _signature_context(context, level)
+    eff_mod = (
+        str(modality).strip()
+        if isinstance(modality, str) and modality.strip()
+        else str(context.get("default_modality") or "CRISPR knockout")
+    )
+    ctx["perturbation_modality"] = eff_mod
     if level == 1:
         sys_prompt = SYSTEM_INVERSE_DESIGN_THINK if enable_thinking else SYSTEM_INVERSE_DESIGN_DIRECT
         payload: dict[str, Any] = {
             "task": "inverse_perturbation_design",
             "level": 1,
             "top_k": k,
+            "modality": eff_mod,
             "context": ctx,
             "goal": goal,
             "shots": list(shots or []),
@@ -1326,6 +1680,7 @@ def build_inverse_messages(
             "task": "inverse_combo",
             "level": 2,
             "top_k": k,
+            "modality": eff_mod,
             "context": ctx,
             "goal": goal,
             "library": {"mode": "explicit_combinations", "candidates": designs},
@@ -1335,6 +1690,7 @@ def build_inverse_messages(
         payload = {
             "task": "inverse_sequential",
             "level": 3,
+            "modality": eff_mod,
             "context": ctx,
             "goal": goal,
             "library": {
@@ -1347,15 +1703,25 @@ def build_inverse_messages(
     if custom:
         payload["custom_signatures"] = custom
 
+    polarity_hint = (
+        f"IMPORTANT: Candidate perturbations use modality='{eff_mod}'. "
+        "Account for loss-of-function vs activation/inhibition polarity strictly (knockout/knockdown of an activator "
+        "reduces its targets; knockout of a repressor derepresses its targets). "
+        "If no candidate in library achieves the requested direction without violating flat constraints, set abstain=true."
+    )
     user_prompt = json.dumps(payload, ensure_ascii=level != 1, separators=(",", ":"), allow_nan=False)
     if level == 1:
         user_prompt = (
             "Design the perturbation ranking for the target goal below.\n"
+            + polarity_hint
+            + "\n"
             + user_prompt
             + '\nReturn ONLY a JSON object: {"abstain":false,"ranked_perturbations":[...]} '
             + f"(up to {k} unique IDs from library.candidates, "
             + 'or {"abstain":true,"ranked_perturbations":[]} if no candidate is feasible).'
         )
+    else:
+        user_prompt = polarity_hint + "\n" + user_prompt
     return [
         {"role": "system", "content": sys_prompt},
         {"role": "user", "content": user_prompt},
@@ -1387,9 +1753,18 @@ def build_pathway_messages(
     }
     if custom:
         payload["custom_signatures"] = custom
+    custom_note = ""
+    if custom:
+        custom_note = (
+            " For any custom_signatures entry: (a) ONLY list driver genes from that signature's own gene list, "
+            "and (b) when both 'up' and 'down' gene lists are given, score the signed contrast (mean delta of 'up' "
+            "genes MINUS mean delta of 'down' genes)."
+        )
     user_prompt = (
-        "Predict the directional shift (UP, DOWN, FLAT), standardized score, and up to 3 driver genes "
-        "for each queried signature below.\n"
+        "Predict the directional shift (UP, DOWN, FLAT), standardized score, and STRICTLY AT MOST 3 driver genes "
+        "for each queried signature below (never output more than 3 drivers per signature)."
+        + custom_note
+        + "\n"
         + json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         + ("\nAfter concise reasoning inside <think>...</think>, return: " if enable_thinking else "\nReturn ONLY: ")
         + '{"scores":{"<sig_id>":{"dir":"UP|DOWN|FLAT","score":0.0,"drivers":[]},...}}'
@@ -1597,13 +1972,33 @@ def parse_inverse_json(
     obj = _extract_json_obj(text, allow_nested=True)
     if not isinstance(obj, dict) or type(top_k) is not int or top_k < 1:
         return None
-    abstain = obj.get("abstain")
-    if type(abstain) is not bool or type(level) is not int or level not in (1, 2, 3):
+    if type(level) is not int or level not in (1, 2, 3):
         return None
     fields = {1: "ranked_perturbations", 2: "ranked_combinations", 3: "plan"}
     if any(field in obj for n, field in fields.items() if n != level):
         return None
-    raw_list = obj.get(fields[level], [] if abstain else None)
+    raw_list = obj.get(fields[level])
+    used_alias = False
+    if raw_list is None:
+        aliases = {
+            2: ("top_combos", "combinations", "combos"),
+            3: ("sequence", "ordered_plan", "steps", "ranked_sequences"),
+        }.get(level, ())
+        for ak in aliases:
+            if ak in obj:
+                raw_list = obj[ak]
+                used_alias = True
+                break
+    if "abstain" in obj:
+        abstain = obj.get("abstain")
+        if type(abstain) is not bool:
+            return None
+    elif used_alias and raw_list:
+        abstain = False
+    else:
+        return None
+    if raw_list is None and abstain:
+        raw_list = []
     if not isinstance(raw_list, list):
         return None
     if (abstain and raw_list) or (not abstain and not raw_list):
@@ -1613,7 +2008,12 @@ def parse_inverse_json(
     dropped: list[str] = []
     try:
         ids, _ = _inverse_library(candidates, level)
-        selections = [raw_list] if level == 3 and raw_list else raw_list
+        if level == 2 and used_alias and len(raw_list) >= 2 and len(raw_list) % 2 == 0 and all(isinstance(x, str) and "+" not in x for x in raw_list):
+            selections = [raw_list[i : i + 2] for i in range(0, len(raw_list), 2)]
+        elif level == 3 and raw_list:
+            selections = raw_list if isinstance(raw_list[0], list) else [raw_list]
+        else:
+            selections = raw_list
         for selection in selections:
             key, item_id, _ = _inverse_candidate(selection, level)
             if key not in ids:
@@ -1626,12 +2026,15 @@ def parse_inverse_json(
         return None
     if not abstain and not ranked:
         return None
-    return {
+    out_inv: dict[str, Any] = {
         "abstain": abstain,
         "ranked_perturbations": list(dict.fromkeys(ranked))[:top_k],
         "out_of_library_dropped": list(dict.fromkeys(dropped)),
         "library_size": len(ids),
     }
+    if abstain and isinstance(obj.get("reason"), str) and obj["reason"].strip():
+        out_inv["abstention_reason"] = obj["reason"].strip()
+    return out_inv
 
 
 def parse_pathway_json(
@@ -1691,6 +2094,8 @@ def parse_pathway_json(
 def parse_prediction_and_explanation(
     text: str,
     max_k: int,
+    *,
+    dedupe: bool = False,
 ) -> tuple[list[str], list[str], str] | None:
     """Parse `Up: ... / Down: ...` with optional `Explanation: ...` from one completion.
 
@@ -1726,6 +2131,12 @@ def parse_prediction_and_explanation(
             lists.append([])
             continue
         genes = [g.strip().upper() for g in group.split(",") if g.strip()]
+        if dedupe:
+            genes = list(dict.fromkeys(genes))
+            if not genes or any(g == "NONE" or not _GENE_RE.fullmatch(g) for g in genes):
+                return None
+            lists.append(genes[:max_k])
+            continue
         if (
             not genes
             or len(genes) != len(set(genes))

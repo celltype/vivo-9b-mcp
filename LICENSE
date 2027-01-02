@@ -22,8 +22,7 @@ SOFTWARE.
 
 ---
 IMPORTANT MODEL WEIGHTS LICENSE NOTICE:
-This MIT License applies ONLY to the `celltype-vivo-9b-mcp` software wrapper,
+This MIT License applies to the `celltype-vivo-9b-mcp` software wrapper,
 prompts, client utilities, and documentation in this repository.
-The `CellType/Vivo-9B` model weights are licensed separately under the
-CellType Vivo 9B Non-Commercial Research License v1.0
-(`celltype-vivo-nc-research-1.0`). See `NOTICE` for details.
+The `CellType/Vivo-9B` open-weights model is distributed separately under the
+Apache License 2.0 (`Apache-2.0`). See `NOTICE` for attribution and responsible-use details.

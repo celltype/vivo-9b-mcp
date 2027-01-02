@@ -3,8 +3,7 @@
 
 Model: `CellType/Vivo-9B` — 9.41B hybrid Gated DeltaNet + Full Attention
 (`Qwen3_5ForConditionalGeneration`), fine-tuned derivative of `Qwen/Qwen3.5-9B`
-(Copyright 2026 Alibaba Cloud, Apache License 2.0), 262,144-token native context
-(packed 64k SFT / 58k RL context windows), non-agentic.
+(Copyright 2026 Alibaba Cloud, Apache License 2.0), 262,144-token native context, non-agentic.
 
 Demonstrates the verified optimal CellType/Vivo-9B DEG inference recipe against a local
 OpenAI-compatible vLLM server using only Python's standard library:
@@ -21,8 +20,7 @@ Supports both schemas:
 
 License & Attribution:
   - Script license: MIT (`celltype-vivo-9b-mcp`).
-  - Weights license: CellType Vivo 9B Non-Commercial Research License v1.0
-    (`celltype-vivo-nc-research-1.0`; commercial licensing: legal@celltype.com).
+  - Weights license: Apache License 2.0 (`Apache-2.0`; academic and commercial use permitted).
 
 Usage:
     # Terminal 1:
