@@ -44,22 +44,26 @@ PATHWAY_KEYS: tuple[str, ...] = tuple(k for k, _ in PATHWAY_PANELS)
 # Ribosomal / mitochondrial housekeeping filter preventing baseline prompt echo.
 # Explicitly excludes ribosomal S6 kinases (RPS6KA*, RPS6KB*, RPS6KC*, RPS6KL*).
 _HOUSEKEEPING_RE = re.compile(
-    r"^(?:RPLP?\d+|RPS(?!6K[ABCL])\d+|RPSA$|MRP[SL]\d+|MT-)",
+    r"^(?:RPLP?\d+|RPS(?!6K[ABCL])\d+|RPSA$|MRP[SL]\d+|MT-|UBA52$|FAU$)",
     re.IGNORECASE,
 )
 
-# Modality, guide, replicate, and direction suffixes stripped for sibling-perturbation exclusion.
+# Modality, guide, replicate, and direction prefixes/suffixes stripped for sibling-perturbation exclusion.
 # Note: bare numeric replicate suffixes require whitespace/underscore/colon (`_1`, `:2`), NEVER hyphen (`-1`),
 # so hyphenated genes and cytokines (`IL-2`/`IL-6`, `NKX2-1`/`NKX2-5`, `PD-1`, `IP-10`) are preserved intact.
+_SIBLING_PAREN_RE = re.compile(r"\s*\([^)]*\)\s*")
 _SIBLING_SUFFIX_RE = re.compile(
     r"(?:(?:[\s_:-]+(?:"
-    r"CRISPR[IA]|KO|KD|OE|ACT|ACTIVATION|INHIB(?:ITION)?|SHRNA|SIRNA|"
+    r"CRISPR[IAN]?|KO|KD|OE|WT|ACT|ACTIVATION|INHIB(?:ITION)?|SHRNA|SIRNA|"
     r"OVEREXPR(?:ESSION)?|KNOCKOUT|KNOCKDOWN|UP|DOWN|PLUS|MINUS|POS|NEG|REV|FWD|"
     r"(?:SG|GRNA|GUIDE|SH|SI|REP|CLONE|POOL)[A-Z0-9]*"
     r"))|(?:[\s_:]+\d+))+$",
     re.IGNORECASE,
 )
-_SIBLING_PREFIX_DELIM_RE = re.compile(r"^(?:SG|SH|SI|GRNA)[_-](?=[A-Z0-9])", re.IGNORECASE)
+_SIBLING_PREFIX_DELIM_RE = re.compile(
+    r"^(?:(?:CRISPR[IAN]?|SG|SH|SI|GRNA|GUIDE|KO|KD|OE)\d*[_:\s-]+)+(?=[A-Z0-9])",
+    re.IGNORECASE,
+)
 _SIBLING_PREFIX_CAMEL_RE = re.compile(r"^(?:sg|sh|si|gRNA)(?=[A-Z][A-Z0-9])")
 _COMBO_SPLIT_RE = re.compile(r"\s*(?:->|<-|<->|_TO_|_VS_|\+|/|;|\s+AND\s+)\s*", re.IGNORECASE)
 _CONTROL_PARTNERS: frozenset[str] = frozenset(
@@ -402,8 +406,9 @@ _PARALOG_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("S100A", re.compile(r"^S100A\d+$", re.I)),
     ("CCL", re.compile(r"^CCL\d+$", re.I)),
     ("ANXA", re.compile(r"^ANXA\d+$", re.I)),
-    ("HIST", re.compile(r"^(?:H[1-4](?:[AB]C\d+|C\d+|-\d+)|HIST[1-4]H)", re.I)),
-    ("OXPHOS", re.compile(r"^(?:NDUF[ABCSV]\d|COX[4-8][A-Z0-9]|ATP5[A-Z0-9]|ATP6V\d|UQCR[A-Z0-9])", re.I)),
+    ("HIST", re.compile(r"^(?:H1-\d+|H2A[A-Z0-9]+|H2B[A-Z0-9]+|H3[-C][A-Z0-9]*|H4[-C][A-Z0-9]*|HIST[1-4]H)", re.I)),
+    ("OXPHOS", re.compile(r"^(?:NDUF[A-Z0-9]+|COX[4-8][A-Z0-9]|ATP5[A-Z0-9]|ATP6V\d|UQCR[A-Z0-9])", re.I)),
+    ("CORF", re.compile(r"^C(?:\d+|X|Y)ORF\d+$", re.I)),
     ("SLC", re.compile(r"^SLC\d+A\d+$", re.I)),
     ("TMED", re.compile(r"^TMED\d+", re.I)),
     ("ZNF", re.compile(r"^ZNF\d+$", re.I)),
@@ -479,12 +484,116 @@ def k562_tp53_context_warning(intervention: str, context: dict[str, Any] | None)
     if "K562" not in ctx_str:
         return None
     tu = canonicalize_symbol(intervention)
-    if tu in ("TP53", "MDM2", "MDM4", "NUTLIN-3", "NUTLIN-3A", "IDASANUTLIN"):
+    if tu in ("TP53", "MDM2", "MDM4", "USP7", "PPM1D", "NUTLIN-3", "NUTLIN-3A", "NUTLIN3", "IDASANUTLIN"):
         return (
             "Biological context note: K562 is homozygous TP53-null (Q136fs); wild-type p53 signaling "
             "and MDM2-p53 reactivation are non-functional in K562 (use TP53-WT RPE1 to assay p53 pathway activation)."
         )
     return None
+
+
+def filter_inverse_input_candidates(
+    candidates: list[InverseCandidate],
+    *,
+    level: int = 1,
+    modality: str = "",
+) -> tuple[list[InverseCandidate], list[str], list[str]]:
+    """Pre-filter ungrounded proprietary compound codes and negative-control vehicles before GPU dispatch."""
+    kept: list[InverseCandidate] = []
+    ungrounded_dropped: list[str] = []
+    vehicles_dropped: list[str] = []
+
+    def _tokens(cand: InverseCandidate) -> list[str]:
+        if isinstance(cand, str):
+            return [t.strip() for t in re.split(r"\s*(?:\+|->)\s*", cand.strip()) if t.strip()]
+        if isinstance(cand, list):
+            toks: list[str] = []
+            for item in cand:
+                if isinstance(item, str) and item.strip():
+                    toks.append(item.strip())
+                elif isinstance(item, dict):
+                    nm = str(item.get("perturbation") or item.get("intervention") or "").strip()
+                    if nm:
+                        toks.append(nm)
+            return toks
+        return []
+
+    def _label(cand: InverseCandidate) -> str:
+        if isinstance(cand, str):
+            return cand.strip()
+        toks = _tokens(cand)
+        sep = "+" if level == 2 else "->"
+        return sep.join(toks) if toks else str(cand)
+
+    for cand in candidates:
+        toks = _tokens(cand)
+        if not toks:
+            kept.append(cand)
+            continue
+        if any(is_ungrounded_compound_code(t, modality) for t in toks):
+            ungrounded_dropped.append(_label(cand))
+            continue
+        if all(is_negative_control_intervention(t) for t in toks):
+            vehicles_dropped.append(_label(cand))
+            continue
+        kept.append(cand)
+    return kept, ungrounded_dropped, vehicles_dropped
+
+
+def drop_rejected_candidates_from_trace(
+    ranked: list[str],
+    reasoning_trace: str | None,
+) -> tuple[list[str], list[str]]:
+    """Drop candidates explicitly marked 'verdict: reject' inside the model's reasoning trace."""
+    if not ranked or not reasoning_trace:
+        return list(ranked), []
+    rejected_tokens: set[str] = set()
+    for m in re.finditer(
+        r"(?:try|candidate|option)\s*:\s*([A-Z0-9_+>\- ]{2,40})[^\n]{0,180}?verdict\s*:\s*reject\b",
+        reasoning_trace,
+        re.IGNORECASE,
+    ):
+        tok = re.sub(r"\s+", "", m.group(1)).upper()
+        if tok:
+            rejected_tokens.add(tok)
+    if not rejected_tokens:
+        return list(ranked), []
+    kept: list[str] = []
+    dropped: list[str] = []
+    for c in ranked:
+        cu = re.sub(r"\s+", "", str(c)).upper()
+        if cu in rejected_tokens:
+            dropped.append(c)
+        else:
+            kept.append(c)
+    return kept, dropped
+
+
+def detect_near_duplicate_state_a_bridge(
+    query_delta_a: dict[str, float],
+    bridge_delta_a: dict[str, float],
+    panel: list[str],
+) -> bool:
+    """Detect disguised leakage when a bridge's State-A profile is virtually identical to the query's."""
+    shared = [g for g in panel if g in query_delta_a and g in bridge_delta_a]
+    if len(shared) < 5:
+        return False
+    qa = [float(query_delta_a[g]) for g in shared]
+    ba = [float(bridge_delta_a[g]) for g in shared]
+    q_rms = math.sqrt(sum(x * x for x in qa) / len(qa))
+    if q_rms < 0.08:
+        return False
+    mae = sum(abs(x - y) for x, y in zip(qa, ba)) / len(qa)
+    if mae > 0.025:
+        return False
+    mq = sum(qa) / len(qa)
+    mb = sum(ba) / len(ba)
+    vq = sum((x - mq) ** 2 for x in qa)
+    vb = sum((y - mb) ** 2 for y in ba)
+    if vq <= 1e-12 or vb <= 1e-12:
+        return False
+    corr = sum((x - mq) * (y - mb) for x, y in zip(qa, ba)) / math.sqrt(vq * vb)
+    return bool(math.isfinite(corr) and corr >= 0.995)
 
 
 def filter_inverse_ranked_candidates(
@@ -575,7 +684,12 @@ def filter_deg_gene_list(
         if max_per_paralog_family > 0 and g not in preserve:
             for fam, rx in _PARALOG_FAMILY_PATTERNS:
                 if rx.match(g):
-                    fam_cap = min(max_per_paralog_family, 4) if fam in ("HIST", "OXPHOS") else max_per_paralog_family
+                    if fam == "CORF":
+                        fam_cap = min(max_per_paralog_family, 2)
+                    elif fam in ("HIST", "OXPHOS"):
+                        fam_cap = min(max_per_paralog_family, 4)
+                    else:
+                        fam_cap = max_per_paralog_family
                     cur = fam_counts.get(fam, 0)
                     if cur >= fam_cap:
                         capped = True
@@ -648,6 +762,21 @@ def check_inverse_preflight_abstention(
     ctx_str = " ".join(
         str((context or {}).get(k) or "") for k in ("id", "cell_type", "lab_context", "condition")
     ).upper()
+    _off_lineage_immune = {
+        "INS", "ALB", "MYH7", "MYH6", "TNNI3", "TNNT2", "FGG", "FGB", "FGA",
+        "HBB", "HBA1", "HBA2", "RHO", "OPN1LW", "OPN1MW", "APOA1", "APOB", "CYP2E1", "CYP3A4",
+    }
+    if any(
+        tok in ctx_str for tok in ("M1", "MACROPHAGE", "THP", "PBMC", "MONOCYTE", "JURKAT", "T-CELL", "MYELOID")
+    ) and norm_cands and all(
+        (c in _off_lineage_immune or bool(re.fullmatch(r"OR\d+[A-Z]\d+", c)))
+        for c in norm_cands
+    ):
+        if not any(t in _off_lineage_immune for t in (gu | gd)):
+            return (
+                f"All candidate targets ({norm_cands[:6]}) are off-lineage genes unexpressed in "
+                "myeloid/immune cells; perturbation cannot specifically achieve the requested signaling goal."
+            )
     if "K562" in ctx_str and (
         "HALLMARK_P53_PATHWAY" in pu or bool(gu & {"CDKN1A", "BAX", "BBC3", "GDF15"})
     ):
@@ -760,16 +889,17 @@ def canonicalize_symbol(symbol: str) -> str:
 
 
 def _strip_single_pert_decorations(token: str) -> str:
-    raw = token.strip()
+    raw = _SIBLING_PAREN_RE.sub(" ", token.strip()).strip() or token.strip()
     # Apply case-sensitive camelCase prefix stripping BEFORE uppercasing so real HGNC genes
     # (SHH, SGK1, SIK1, SHARPIN, SHFL) are never mangled while `sgTP53` / `shSTAT1` strip cleanly.
-    # Strip delimited guide prefixes (`SG_SHH`, `SH-SGK1`) BEFORE suffixes so target symbols
+    # Strip delimited guide/modality prefixes (`SG_SHH`, `CRISPRi_STAT1`) BEFORE suffixes so target symbols
     # starting with SH/SG/SI are never stripped as guide suffixes.
     no_camel = _SIBLING_PREFIX_CAMEL_RE.sub("", raw) or raw
     up = no_camel.upper()
     no_pre = _SIBLING_PREFIX_DELIM_RE.sub("", up).strip() or up
     no_suf = _SIBLING_SUFFIX_RE.sub("", no_pre).strip() or no_pre
-    return no_suf
+    no_pre2 = _SIBLING_PREFIX_DELIM_RE.sub("", no_suf).strip() or no_suf
+    return no_pre2
 
 
 def extract_sibling_keys(name: str) -> frozenset[str]:
@@ -1757,13 +1887,21 @@ def build_pathway_messages(
     if custom:
         custom_note = (
             " For any custom_signatures entry: (a) ONLY list driver genes from that signature's own gene list, "
-            "and (b) when both 'up' and 'down' gene lists are given, score the signed contrast (mean delta of 'up' "
-            "genes MINUS mean delta of 'down' genes)."
+            "and (b) ALWAYS score the signed contrast `mean(up_genes) - mean(down_genes)` — including for DOWN-ONLY "
+            "signatures (`up` omitted or empty, only `down` supplied): when the `down` genes are REPRESSED (negative deltas), "
+            "`-mean(down)` is POSITIVE so `dir` MUST be `UP` with a POSITIVE score."
+        )
+    k562_hint = ""
+    if k562_tp53_context_warning(pert, context):
+        k562_hint = (
+            " BIOLOGICAL GENOTYPE CONSTRAINT: K562 is homozygous TP53-null (Q136fs); wild-type p53 signaling "
+            "cannot be activated by MDM2/nutlin/USP7 perturbation in K562 (score p53 targets FLAT / near 0)."
         )
     user_prompt = (
         "Predict the directional shift (UP, DOWN, FLAT), standardized score, and STRICTLY AT MOST 3 driver genes "
         "for each queried signature below (never output more than 3 drivers per signature)."
         + custom_note
+        + k562_hint
         + "\n"
         + json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         + ("\nAfter concise reasoning inside <think>...</think>, return: " if enable_thinking else "\nReturn ONLY: ")
@@ -1981,7 +2119,7 @@ def parse_inverse_json(
     used_alias = False
     if raw_list is None:
         aliases = {
-            2: ("top_combos", "combinations", "combos"),
+            2: ("top_combos", "combinations", "combos", "selected"),
             3: ("sequence", "ordered_plan", "steps", "ranked_sequences"),
         }.get(level, ())
         for ak in aliases:
@@ -2078,7 +2216,7 @@ def parse_pathway_json(
             drivers = [g for g in re.split(r"[,;\s]+", drivers) if g]
         if not isinstance(drivers, list) or not all(isinstance(g, str) for g in drivers):
             return None
-        clean = list(dict.fromkeys(g.strip().upper() for g in drivers if g.strip()))
+        clean = list(dict.fromkeys(canonicalize_symbol(g) for g in drivers if g.strip()))
         allowed = members.get(sig.upper())
         if any(not _GENE_RE.fullmatch(g) or (allowed is not None and g not in allowed) for g in clean):
             return None

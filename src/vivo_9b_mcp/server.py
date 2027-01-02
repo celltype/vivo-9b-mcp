@@ -427,9 +427,9 @@ def create_fastmcp_server(engine: Vivo9BEngine, *, loopback_security: bool = Tru
     @mcp.tool(
         name="predict_and_explain",
         description=(
-            "Predict ranked UP/DOWN DEGs paired with biological mechanism reasoning in one call. "
-            "Thinking mode is enabled by default so CellType/Vivo-9B emits its structured hypothesis and regulon trace; "
-            "pass enable_thinking=False for fast direct Up/Down output."
+            "Predict ranked UP/DOWN DEGs paired with a grounded biological mechanism explanation in one call. "
+            "Defaults to fast direct mode + grounded explanation (enable_thinking=False); pass enable_thinking=True "
+            "to also inspect CellType/Vivo-9B's raw reasoning trace."
         ),
         annotations=_READONLY_STOCHASTIC_ANNOTATIONS,
     )
@@ -442,7 +442,7 @@ def create_fastmcp_server(engine: Vivo9BEngine, *, loopback_security: bool = Tru
         max_baseline_genes: StrictInt = 500,
         max_k: StrictInt = 40,
         temperature: StrictNumber | None = None,
-        enable_thinking: StrictBool = True,
+        enable_thinking: StrictBool = False,
     ) -> dict[str, Any]:
         return await engine.predict_and_explain(
             intervention=intervention,
@@ -540,7 +540,7 @@ def create_fastmcp_server(engine: Vivo9BEngine, *, loopback_security: bool = Tru
         modality: StrictStr | None = None,
         query_signatures: list[StrictStr] | None = None,
         custom_signatures: dict[str, Any] | None = None,
-        enable_thinking: StrictBool = False,
+        enable_thinking: StrictBool = True,
         temperature: StrictNumber | None = None,
     ) -> dict[str, Any]:
         return await engine.predict_pathway(

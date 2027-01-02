@@ -853,8 +853,26 @@ def assess_panel_confidence(
     else:
         regime = "zero_shot_singles"
 
+    is_ood_ctx = bool(isinstance(ctx, dict) and ctx.get("is_builtin") is False)
     q80 = float(cal["conformal"]["q80_by_regime"][regime])
+    if is_ood_ctx and n_shots < 5:
+        q80 *= 1.45
     min_hw = 0.22 if (regime == "zero_shot_singles" and n_shots < 5 and not has_state_a) else 0.0
+    if is_ood_ctx and n_shots < 5:
+        min_hw = max(min_hw, 0.35)
+
+    q_vals_rounded = [round(float(v), 1) for v in y_hat]
+    nz_q = [v for v in q_vals_rounded if abs(v) >= 0.05]
+    most_common_frac = (
+        max(nz_q.count(v) for v in set(nz_q)) / float(n_genes) if (nz_q and n_genes >= 6) else 0.0
+    )
+    constant_collapse = bool(
+        n_shots < 5 and not has_state_a and n_genes >= 6 and most_common_frac >= 0.80 and float(np.std(y_hat)) < 0.12
+    )
+    low_dir_certainty = bool(
+        n_shots < 5 and not has_state_a and mean_p_dir is not None and mean_p_dir < 0.65
+    )
+
     gene_intervals_80: dict[str, list[float]] = {}
     gene_halfwidth_80: dict[str, float] = {}
     for i, g in enumerate(panel):
@@ -871,6 +889,8 @@ def assess_panel_confidence(
             t_h,
         )
         raw_hw = max(min_hw, q80 * sig_g)
+        if constant_collapse or low_dir_certainty:
+            raw_hw = max(raw_hw, abs(yh_g) + 0.08)
         if not (math.isfinite(sig_g) and math.isfinite(raw_hw) and math.isfinite(yh_g - raw_hw) and math.isfinite(yh_g + raw_hw)):
             return _fail_closed_invalid("Conformal interval width overflowed to non-finite value; failing closed.")
         hw = round(raw_hw, 3)
@@ -918,6 +938,9 @@ def assess_panel_confidence(
         if bio["target_baseline_bin"] == "absent_or_unexpressed":
             conf_score = min(conf_score, float(th["medium"]) - 0.05)
             epistemic_confidence = "low"
+        elif (is_ood_ctx and n_shots < 5) or constant_collapse or low_dir_certainty:
+            conf_score = min(conf_score, min(0.35, float(th["medium"]) - 0.01))
+            epistemic_confidence = "low"
         elif conf_score >= float(th["high"]) and not cap_at_medium:
             epistemic_confidence = "high"
         elif conf_score >= float(th["medium"]):
@@ -956,8 +979,12 @@ def assess_panel_confidence(
             reasons.append(f"Calibrated in-context with {n_shots} pilot perturbations from the target assay.")
         if isinstance(ctx, dict) and ctx.get("is_builtin") is False:
             reasons.append(
-                f"Target context '{ctx.get('cell_type') or ctx.get('id')}' is outside built-in reference contexts; treat zero-shot magnitudes cautiously."
+                f"Target context '{ctx.get('cell_type') or ctx.get('id')}' is outside built-in reference contexts; confidence capped at low and PI80 widened until >=5 target-context shots/bridges are provided."
             )
+        if constant_collapse:
+            reasons.append("Detected uniform/constant zero-shot panel vector collapse; confidence downgraded to low and PI80 widened to bracket zero.")
+        elif low_dir_certainty:
+            reasons.append("Low numeric-token directional certainty (<65%); PI80 widened to bracket zero and confidence downgraded to low.")
         if bio["target_baseline_bin"] == "absent_or_unexpressed":
             reasons.append("Target appears unexpressed in baseline context; knockout effect may be minimal.")
         if not is_valid_cal:
